@@ -2552,7 +2552,7 @@ struct WorkspaceView: View {
                     systemImage: "pin"
                 )
             }
-            .help(isPinnedSidebarEnabled ? "Hide Pins" : "Show Pins")
+            .help(isPinnedSidebarEnabled ? "Hide Pins (⌘P)" : "Show Pins (⌘P)")
 
             Button {
                 isTaskSidebarEnabled.toggle()
@@ -2562,7 +2562,7 @@ struct WorkspaceView: View {
                     systemImage: "checklist"
                 )
             }
-            .help(isTaskSidebarEnabled ? "Hide Tasks" : "Show Tasks")
+            .help(isTaskSidebarEnabled ? "Hide Tasks (⌘I)" : "Show Tasks (⌘I)")
 
             Button {
                 hidesCompletedGlobally.toggle()
@@ -4833,17 +4833,23 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
                 guard let self, self.isActiveWindow else { return event }
 
                 let shortcutFlags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+                if shortcutFlags == [.command] {
+                    switch event.keyCode {
+                    case 35: // P
+                        self.onTogglePinnedSidebar?()
+                        return nil
+                    case 34: // I
+                        self.onToggleTaskSidebar?()
+                        return nil
+                    default:
+                        return event
+                    }
+                }
                 guard shortcutFlags == [.command, .shift] else { return event }
 
                 switch event.keyCode {
                 case 125:
                     self.onToggleSplitView?()
-                    return nil
-                case 123:
-                    self.onTogglePinnedSidebar?()
-                    return nil
-                case 124:
-                    self.onToggleTaskSidebar?()
                     return nil
                 case 3:
                     self.onOpenSearch?()

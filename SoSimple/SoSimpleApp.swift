@@ -52,12 +52,12 @@ struct SoSimpleApp: App {
                 Button("Toggle Pins Sidebar") {
                     NotificationCenter.default.post(name: .toggleWorkspacePinnedSidebar, object: nil)
                 }
-                .keyboardShortcut(.leftArrow, modifiers: [.command, .shift])
+                .keyboardShortcut("p", modifiers: .command)
 
                 Button("Toggle Tasks Sidebar") {
                     NotificationCenter.default.post(name: .toggleWorkspaceTaskSidebar, object: nil)
                 }
-                .keyboardShortcut(.rightArrow, modifiers: [.command, .shift])
+                .keyboardShortcut("i", modifiers: .command)
             }
         }
     }
