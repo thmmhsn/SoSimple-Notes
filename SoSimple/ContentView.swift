@@ -3576,7 +3576,7 @@ struct TagSidebar: View {
                             }
                             if !isCollapsed {
                                 ForEach(section.items) { item in
-                                    todoRow(for: item, showsProjectTitle: false)
+                                    todoRow(for: item, showsProjectTitle: false, extraIndent: 18)
                                 }
                             }
                         }
@@ -3600,7 +3600,7 @@ struct TagSidebar: View {
         }
     }
 
-    private func todoRow(for item: TaggedOutlineItem, showsProjectTitle: Bool) -> some View {
+    private func todoRow(for item: TaggedOutlineItem, showsProjectTitle: Bool, extraIndent: CGFloat = 0) -> some View {
         TaggedTodoRow(
             paneID: paneID,
             item: item,
@@ -3645,6 +3645,7 @@ struct TagSidebar: View {
                 deleteIfEmpty(item.id)
             },
             showsProjectTitle: showsProjectTitle,
+            extraIndent: extraIndent,
             hasChildren: item.isFromTodoNode && store.childCount(for: item.id) > 0,
             isCollapsed: collapsedTodoItemIDs.contains(item.id),
             onToggleCollapsed: {
@@ -3949,6 +3950,7 @@ struct TaggedTodoRow: View {
     let onPasteOutline: ([OutlineItem]) -> Void
     let onDeleteIfEmpty: () -> Bool
     var showsProjectTitle = true
+    var extraIndent: CGFloat = 0
     var hasChildren = false
     var isCollapsed = false
     var onToggleCollapsed: (() -> Void)? = nil
@@ -4026,7 +4028,7 @@ struct TaggedTodoRow: View {
         }
         .padding(.vertical, 1)
         .padding(.horizontal, 8)
-        .padding(.leading, CGFloat(item.depth) * 18)
+        .padding(.leading, CGFloat(item.depth) * 18 + extraIndent)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
     }
