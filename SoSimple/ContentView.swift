@@ -3704,19 +3704,12 @@ struct TagSidebar: View {
     @Binding var selectedTag: String?
     let onOpenItem: (UUID) -> Void
 
-    private enum ProjectFilter: Hashable {
-        case all
-        case noProject
-        case project(String)
-    }
-
     @State private var paneID = UUID()
     @State private var editingItemID: UUID?
     @AppStorage("subnote.hideDone.tasks") private var hidesCompletedItems = false
     @AppStorage("subnote.groupByProject.tasks") private var groupsByProject = true
     @AppStorage("subnote.collapsedProjects.tasks") private var collapsedProjectsStorage = ""
     @AppStorage("subnote.collapsedTodoItems.tasks") private var collapsedTodoItemsStorage = ""
-    @State private var selectedProjectFilter = ProjectFilter.all
     @State private var isTaskOptionsPresented = false
     @Environment(\.colorScheme) private var colorScheme
 
@@ -3730,7 +3723,6 @@ struct TagSidebar: View {
 
                 Spacer(minLength: 8)
 
-                projectFilterMenu
                 taskOptionsButton
             }
             .padding(.horizontal, 14)
@@ -3773,9 +3765,6 @@ struct TagSidebar: View {
             if selectedTag == nil {
                 selectedTag = "i"
             }
-        }
-        .onChange(of: selectedTag) { _, _ in
-            selectedProjectFilter = .all
         }
     }
 
@@ -3837,38 +3826,6 @@ struct TagSidebar: View {
         )
     }
 
-    private var projectFilterMenu: some View {
-        Menu {
-            Button("All Projects") {
-                selectedProjectFilter = .all
-            }
-
-            Button("No Project") {
-                selectedProjectFilter = .noProject
-            }
-
-            if !projectOptions.isEmpty {
-                Divider()
-            }
-
-            ForEach(projectOptions, id: \.self) { projectTitle in
-                Button(titleHidingSidebarMarkers(projectTitle)) {
-                    selectedProjectFilter = .project(projectTitle)
-                }
-            }
-        } label: {
-            Label(
-                projectFilterTitle,
-                systemImage: "folder"
-            )
-            .font(.system(size: 12, weight: .semibold))
-            .lineLimit(1)
-        }
-        .menuStyle(.borderlessButton)
-        .frame(maxWidth: 160, alignment: .trailing)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
     private var taskOptionsButton: some View {
         Button {
             isTaskOptionsPresented.toggle()
@@ -3926,14 +3883,7 @@ struct TagSidebar: View {
                     ancestorID = nextID
                 }
             }
-            switch selectedProjectFilter {
-            case .all:
-                return true
-            case .noProject:
-                return item.projectTitle == nil
-            case .project(let selectedProjectTitle):
-                return item.projectTitle == selectedProjectTitle
-            }
+            return true
         }
     }
 
@@ -4002,22 +3952,6 @@ struct TagSidebar: View {
             }
         }
         collapsedProjectsStorage = ids.sorted().joined(separator: "\n")
-    }
-
-    private var projectOptions: [String] {
-        Array(Set(allTaskItems.compactMap(\.projectTitle)))
-            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-    }
-
-    private var projectFilterTitle: String {
-        switch selectedProjectFilter {
-        case .all:
-            return "All Projects"
-        case .noProject:
-            return "No Project"
-        case .project(let title):
-            return titleHidingSidebarMarkers(title)
-        }
     }
 
     private func isBucketItem(_ item: TaggedOutlineItem) -> Bool {
