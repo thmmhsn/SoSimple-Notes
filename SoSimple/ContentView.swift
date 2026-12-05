@@ -1978,6 +1978,7 @@ struct ContentView: View {
     @State private var isShowingDeleteSelectionConfirmation = false
     @State private var pendingDeleteItemIDs = Set<UUID>()
     @State private var lastSelectionToggleClickID: Int?
+    @State private var lastSelectionToggle: (id: UUID, timestamp: TimeInterval, wasMouseDown: Bool)?
     @FocusState private var isFocusedTitleEditing: Bool
     @Environment(\.colorScheme) private var colorScheme
 
@@ -2332,11 +2333,21 @@ struct ContentView: View {
     private func toggleRowSelection(_ id: UUID) {
         // The chevron button and the row's tap gesture can both report the same
         // click; mouse-down and mouse-up share an event number.
+        // The text view handles the mouse-down; the row's tap gesture may then
+        // report the matching mouse-up for the same row.
         if let event = NSApp.currentEvent,
            [.leftMouseDown, .leftMouseUp].contains(event.type) {
-            let clickID = event.eventNumber
-            if clickID == lastSelectionToggleClickID { return }
-            lastSelectionToggleClickID = clickID
+            if event.eventNumber == lastSelectionToggleClickID { return }
+            if event.type == .leftMouseUp,
+               let last = lastSelectionToggle,
+               last.id == id,
+               last.wasMouseDown,
+               event.timestamp - last.timestamp < NSEvent.doubleClickInterval {
+                lastSelectionToggle = nil
+                return
+            }
+            lastSelectionToggleClickID = event.eventNumber
+            lastSelectionToggle = (id, event.timestamp, event.type == .leftMouseDown)
         }
 
         if selectedItemIDs.isEmpty, let editingItemID, editingItemID != id,
@@ -4807,7 +4818,9 @@ struct SelectionClearMouseMonitor: NSViewRepresentable {
                     let self,
                     event.window === self.window,
                     self.hasSelection,
-                    !self.isDraggingSelection
+                    !self.isDraggingSelection,
+                    // ⌘-click adds to or removes from the selection; don't clear it.
+                    !event.modifierFlags.contains(.command)
                 else {
                     return event
                 }
