@@ -2259,8 +2259,9 @@ struct ContentView: View {
 
             Spacer()
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 14)
+        .font(.system(size: 12))
+        .padding(.horizontal, 20)
+        .padding(.vertical, 7)
     }
 
     private func deleteIfEmpty(_ id: UUID) -> Bool {
