@@ -63,7 +63,7 @@ struct SoSimpleApp: App {
         }
 
         Settings {
-            AISettingsView()
+            SubnoteSettingsView()
         }
     }
 }

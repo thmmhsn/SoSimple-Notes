@@ -2634,7 +2634,12 @@ struct WorkspaceView: View {
     @State private var isAIEditSubmitting = false
     @State private var aiEditErrorMessage: String?
     @State private var pendingAIEdit: PendingAIEdit?
-    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage(WindowBackgroundSetting.storageKey) private var windowBackgroundHex = WindowBackgroundSetting.defaultHex
+
+    /// Appearance for content drawn directly on the window background (Pinned sidebar, controls).
+    private var chromeColorScheme: ColorScheme {
+        WindowBackgroundSetting.prefersLightContent(windowBackgroundHex) ? .dark : .light
+    }
 
     var body: some View {
         ZStack {
@@ -2648,7 +2653,7 @@ struct WorkspaceView: View {
                     .ignoresSafeArea(.container, edges: .top)
             }
             .background(
-                WorkspacePanelStyle.chromeBackground(for: colorScheme)
+                WindowBackgroundSetting.color(from: windowBackgroundHex)
                     .ignoresSafeArea()
             )
 
@@ -2731,15 +2736,15 @@ struct WorkspaceView: View {
                     )
                 }
                 .frame(width: 240)
-                // Sits directly on the dark gray chrome, so keep its text legible in light mode.
-                .environment(\.colorScheme, .dark)
+                // Sits directly on the window background, so match text to that colour's brightness.
+                .environment(\.colorScheme, chromeColorScheme)
             }
 
             VStack(alignment: .leading, spacing: 0) {
                 if !isPinnedSidebarEnabled {
                     // No left sidebar to host the controls, so keep them in the chrome above the editor.
                     windowControls(clearsTrafficLights: clearsTrafficLights)
-                        .environment(\.colorScheme, .dark)
+                        .environment(\.colorScheme, chromeColorScheme)
                         .padding(.bottom, -WorkspacePanelStyle.inset)
                 }
 
@@ -2855,10 +2860,6 @@ enum WorkspacePanelStyle {
     static let trafficLightsWidth: CGFloat = 78
     static let cornerRadius: CGFloat = 10
 
-    /// Dark gray chrome behind the rounded panels, used in both light and dark mode.
-    static func chromeBackground(for colorScheme: ColorScheme) -> Color {
-        Color(white: 0.2)
-    }
 }
 
 /// Caps its child's width without stretching shorter content (unlike `.frame(maxWidth:)`).
@@ -3585,12 +3586,13 @@ struct PinnedSidebar: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Text("Pinned")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 14)
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+            .padding(.bottom, 4)
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -3605,7 +3607,8 @@ struct PinnedSidebar: View {
                         )
                     }
                 }
-                .padding(14)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
             }
         }
     }
@@ -3627,18 +3630,18 @@ struct PinnedNoteRow: View {
         let displayTitle = titleHidingSidebarMarkers(title)
 
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: "circle.fill")
-                    .font(.system(size: 6))
+                    .font(.system(size: 5))
                     .foregroundStyle(.secondary)
-                    .frame(width: 34, height: 20)
+                    .frame(width: 8)
                 Text(styledInlineTagText(displayTitle, isComplete: isComplete))
                     .lineLimit(nil)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(minWidth: 80, maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 3)
         .padding(.horizontal, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
