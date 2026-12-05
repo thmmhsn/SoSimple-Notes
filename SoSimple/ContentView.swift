@@ -2640,6 +2640,8 @@ struct WorkspaceView: View {
                         }
                     )
                     .frame(width: 240)
+                    // Sits directly on the dark gray chrome, so keep its text legible in light mode.
+                    .environment(\.colorScheme, .dark)
                 }
 
                 Group {
@@ -2811,10 +2813,9 @@ enum WorkspacePanelStyle {
     static let inset: CGFloat = 8
     static let cornerRadius: CGFloat = 10
 
+    /// Dark gray chrome behind the rounded panels, used in both light and dark mode.
     static func chromeBackground(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color(red: 0.16, green: 0.16, blue: 0.17)
-            : Color(nsColor: .windowBackgroundColor)
+        Color(white: 0.2)
     }
 }
 
