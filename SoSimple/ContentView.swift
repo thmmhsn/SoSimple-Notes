@@ -2106,8 +2106,8 @@ struct ContentView: View {
                                     isFocusedTitleEditing = true
                                     editingItemID = nil
                                 },
-                                onCreateRow: {
-                                    addItemForCurrentView()
+                                onCreateRow: { carriedText in
+                                    addItemForCurrentView(title: carriedText)
                                 }
                             )
                             .onChange(of: isFocusedTitleEditing) { _, isEditing in
@@ -2161,14 +2161,16 @@ struct ContentView: View {
                                         editingItemID = nextID
                                     }
                                 },
-                                onCreateRow: {
+                                onCreateRow: { carriedText in
                                     if store.childCount(for: item.id) > 0 && !collapsedItemIDs.contains(item.id) {
                                         collapsedItemIDs.remove(item.id)
                                         let newID = store.addFirstChild(to: item.id)
+                                        store.setTitle(carriedText, for: newID)
                                         onAIContextChange(aiContextItemID(preferred: newID))
                                         editingItemID = newID
                                     } else {
                                         let newID = store.addSibling(after: item.id)
+                                        store.setTitle(carriedText, for: newID)
                                         onAIContextChange(aiContextItemID(preferred: newID))
                                         editingItemID = newID
                                     }
@@ -2296,15 +2298,17 @@ struct ContentView: View {
         editingItemID = nil
     }
 
-    private func addItemForCurrentView() {
+    private func addItemForCurrentView(title: String = "") {
         isFocusedTitleEditing = false
         if let focusedItemID {
             collapsedItemIDs.remove(focusedItemID)
             let newID = store.addChild(to: focusedItemID)
+            store.setTitle(title, for: newID)
             onAIContextChange(focusedItemID)
             editingItemID = newID
         } else {
             let newID = store.addRoot()
+            store.setTitle(title, for: newID)
             onAIContextChange(newID)
             editingItemID = newID
         }
@@ -3623,8 +3627,9 @@ struct TagSidebar: View {
             onToggleComplete: {
                 store.toggleComplete(item.id)
             },
-            onCreateRow: {
+            onCreateRow: { carriedText in
                 let newID = store.addSibling(after: item.id)
+                store.setTitle(carriedText, for: newID)
                 if !isBucketItem(item), !item.isFromTodoNode {
                     let tag = item.tags.first { supportedTags.contains($0.lowercased()) } ?? "i"
                     store.addTag(tag, to: newID)
@@ -3938,7 +3943,7 @@ struct TaggedTodoRow: View {
     let onMoveUp: () -> Void
     let onMoveDown: () -> Void
     let onToggleComplete: () -> Void
-    let onCreateRow: () -> Void
+    let onCreateRow: (String) -> Void
     let onPasteOutline: ([OutlineItem]) -> Void
     let onDeleteIfEmpty: () -> Bool
     var showsProjectTitle = true
@@ -4043,7 +4048,7 @@ struct OutlineRow: View {
     let onAddChild: () -> Void
     let onMoveUp: () -> Void
     let onMoveDown: () -> Void
-    let onCreateRow: () -> Void
+    let onCreateRow: (String) -> Void
     let onPasteOutline: ([OutlineItem]) -> Void
     let onIndent: () -> Void
     let onOutdent: () -> Void
@@ -4292,7 +4297,7 @@ struct OutlineTextField: NSViewRepresentable {
     @Binding var editingItemID: UUID?
     let onMoveUp: () -> Void
     let onMoveDown: () -> Void
-    let onCreateRow: () -> Void
+    let onCreateRow: (String) -> Void
     let onPasteOutline: ([OutlineItem]) -> Void
     let onIndent: () -> Void
     let onOutdent: () -> Void
@@ -4483,7 +4488,8 @@ struct OutlineTextField: NSViewRepresentable {
                 parent.onMoveDown()
                 return true
             case #selector(NSResponder.insertNewline(_:)):
-                parent.onCreateRow()
+                let carriedText = (textView as? KeyHandlingTextView)?.splitTextAtCursor() ?? ""
+                parent.onCreateRow(carriedText)
                 return true
             case #selector(NSResponder.insertTab(_:)):
                 parent.onIndent()
@@ -4503,7 +4509,7 @@ struct FocusedTitleTextField: NSViewRepresentable {
     let paneID: UUID
     @Binding var text: String
     let onBeginEditing: () -> Void
-    let onCreateRow: () -> Void
+    let onCreateRow: (String) -> Void
 
     func makeNSView(context: Context) -> KeyHandlingTextView {
         let textView = KeyHandlingTextView()
@@ -4571,7 +4577,8 @@ struct FocusedTitleTextField: NSViewRepresentable {
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
             if commandSelector == NSSelectorFromString("insertNewline:")
                 || commandSelector == #selector(NSResponder.insertNewline(_:)) {
-                parent.onCreateRow()
+                let carriedText = (textView as? KeyHandlingTextView)?.splitTextAtCursor() ?? ""
+                parent.onCreateRow(carriedText)
                 return true
             }
 
@@ -4693,7 +4700,7 @@ final class KeyHandlingTextView: NSTextView {
     var wrapsText = false
     var onMoveUp: (() -> Void)?
     var onMoveDown: (() -> Void)?
-    var onCreateRow: (() -> Void)?
+    var onCreateRow: ((String) -> Void)?
     var onPasteOutline: (([OutlineItem]) -> Void)?
     var onIndent: (() -> Void)?
     var onOutdent: (() -> Void)?
@@ -4770,12 +4777,34 @@ final class KeyHandlingTextView: NSTextView {
         if isReturn(event), event.modifierFlags.contains(.command) {
             onToggleComplete?()
         } else if isReturn(event) {
-            onCreateRow?()
+            guard let onCreateRow else { return }
+            onCreateRow(splitTextAtCursor())
         } else if isTab(event) {
             handleTab(event)
         } else {
             super.keyDown(with: event)
         }
+    }
+
+    /// Removes the selection and any text after the cursor from this field and
+    /// returns the text that followed the cursor, so Return can carry it into
+    /// the newly created row.
+    func splitTextAtCursor() -> String {
+        let currentText = string as NSString
+        let selection = selectedRange()
+        guard selection.location != NSNotFound else { return "" }
+        let start = min(selection.location, currentText.length)
+        let carryStart = min(NSMaxRange(selection), currentText.length)
+        guard start < currentText.length else { return "" }
+
+        let carriedText = currentText.substring(from: carryStart)
+        let removalRange = NSRange(location: start, length: currentText.length - start)
+        guard shouldChangeText(in: removalRange, replacementString: "") else { return "" }
+
+        textStorage?.replaceCharacters(in: removalRange, with: "")
+        didChangeText()
+        setSelectedRange(NSRange(location: start, length: 0))
+        return carriedText
     }
 
     func appendInboxTaskMarkerIfNeeded() {

@@ -133,7 +133,9 @@ private struct ReturnSubmittingTextView: UIViewRepresentable {
     let isComplete: Bool
     let onFocus: () -> Void
     let onBlur: () -> Void
-    let onSubmit: () -> Void
+    /// Called on Return with the text that followed the cursor, which has
+    /// already been removed from this field so it can move to the new row.
+    let onSubmit: (String) -> Void
 
     func makeUIView(context: Context) -> UITextView {
         let textView = UITextView()
@@ -211,7 +213,16 @@ private struct ReturnSubmittingTextView: UIViewRepresentable {
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
             guard parent.isEditable else { return false }
             guard text.contains("\n") else { return true }
-            parent.onSubmit()
+            let currentText = (textView.text ?? "") as NSString
+            let start = min(range.location, currentText.length)
+            let carryStart = min(NSMaxRange(range), currentText.length)
+            let carriedText = currentText.substring(from: carryStart)
+            if start < currentText.length {
+                let remainingText = currentText.substring(to: start)
+                textView.text = remainingText
+                parent.text = remainingText
+            }
+            parent.onSubmit(carriedText)
             return false
         }
     }
@@ -569,8 +580,8 @@ struct PhoneOutlineView: View {
                     onBlur: {
                         store.endTitleEditing(item.id)
                     },
-                    onSubmit: {
-                        submitOutlineRow(item.id)
+                    onSubmit: { carriedText in
+                        submitOutlineRow(item.id, carriedText: carriedText)
                     }
                 )
                 .strikethrough(isComplete)
@@ -704,17 +715,19 @@ struct PhoneOutlineView: View {
         navigationPath.append(route)
     }
 
-    private func createRow(afterOrInside id: UUID) {
+    private func createRow(afterOrInside id: UUID, title: String = "") {
         let newID = store.addSibling(after: id)
+        store.setTitle(title, for: newID)
         editingItemID = newID
     }
 
-    private func submitOutlineRow(_ id: UUID) {
-        if store.title(for: id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    private func submitOutlineRow(_ id: UUID, carriedText: String = "") {
+        if carriedText.isEmpty,
+           store.title(for: id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             editingItemID = nil
             return
         }
-        createRow(afterOrInside: id)
+        createRow(afterOrInside: id, title: carriedText)
     }
 
     private func toggleSelection(_ id: UUID) {
@@ -1091,8 +1104,8 @@ struct PhoneTasksView: View {
                     onBlur: {
                         store.endTitleEditing(item.id)
                     },
-                    onSubmit: {
-                        submitTaskRow(item)
+                    onSubmit: { carriedText in
+                        submitTaskRow(item, carriedText: carriedText)
                     }
                 )
                 .strikethrough(isComplete)
@@ -1202,13 +1215,15 @@ struct PhoneTasksView: View {
         return currentTag == "l" ? "i" : "l"
     }
 
-    private func submitTaskRow(_ item: TaggedOutlineItem) {
-        if store.title(for: item.id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    private func submitTaskRow(_ item: TaggedOutlineItem, carriedText: String = "") {
+        if carriedText.isEmpty,
+           store.title(for: item.id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             editingItemID = nil
             return
         }
 
         let newID = store.addSibling(after: item.id)
+        store.setTitle(carriedText, for: newID)
         if bucketTag(for: item) == nil, !item.isFromTodoNode {
             store.addTag(supportedTag(for: item) ?? "i", to: newID)
         }
