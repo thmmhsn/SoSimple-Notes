@@ -2251,10 +2251,17 @@ struct ContentView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                Button(item.title.isEmpty ? "Untitled" : item.title) {
+                Button {
                     focusAndEditFirstVisible(item.id)
+                } label: {
+                    MaxWidthLayout(maxWidth: 220) {
+                        Text(item.title.isEmpty ? "Untitled" : item.title)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
                 .buttonStyle(.plain)
+                .help(item.title)
             }
 
             Spacer()
@@ -2851,6 +2858,24 @@ enum WorkspacePanelStyle {
     /// Dark gray chrome behind the rounded panels, used in both light and dark mode.
     static func chromeBackground(for colorScheme: ColorScheme) -> Color {
         Color(white: 0.2)
+    }
+}
+
+/// Caps its child's width without stretching shorter content (unlike `.frame(maxWidth:)`).
+private struct MaxWidthLayout: Layout {
+    let maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let subview = subviews.first else { return .zero }
+        let width = min(proposal.width ?? .infinity, maxWidth)
+        return subview.sizeThatFits(ProposedViewSize(width: width, height: proposal.height))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(
+            at: bounds.origin,
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height)
+        )
     }
 }
 
