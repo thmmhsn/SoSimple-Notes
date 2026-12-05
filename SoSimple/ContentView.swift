@@ -3641,7 +3641,7 @@ struct PinnedNoteRow: View {
                     .frame(minWidth: 80, maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 6)
         .padding(.horizontal, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
