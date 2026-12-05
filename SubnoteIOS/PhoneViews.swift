@@ -683,13 +683,35 @@ struct PhoneTasksView: View {
         case project(String)
     }
 
-    @State private var selectedTag = "i"
+    private let noProjectSectionID = "no-project"
+
+    private struct ProjectSection: Identifiable {
+        let id: String
+        let title: String
+        let projectID: UUID?
+        let items: [TaggedOutlineItem]
+    }
+
     @AppStorage("subnote.hideDone.tasks") private var hidesCompletedItems = false
+    @AppStorage("subnote.groupByProject.tasks") private var groupsByProject = true
     @State private var selectedProjectFilter = ProjectFilter.all
     @State private var editingItemID: UUID?
+    @State private var projectPath: [String] = []
+
+    /// Inbox and Later tasks combined into one list.
+    private var allTaskItems: [TaggedOutlineItem] {
+        var seenIDs = Set<UUID>()
+        return (store.taskItems(filteredBy: "i") + store.taskItems(filteredBy: "l")).filter { item in
+            seenIDs.insert(item.id).inserted
+        }
+    }
 
     private var items: [TaggedOutlineItem] {
-        store.taskItems(filteredBy: selectedTag).filter { item in
+        allTaskItems.filter { item in
+            // Only a TODO node's direct children are listed; deeper items are reached by opening the row.
+            if item.isFromTodoNode, item.depth > 0 {
+                return false
+            }
             if hidesCompletedItems, store.isComplete(item.id) {
                 return false
             }
@@ -704,39 +726,65 @@ struct PhoneTasksView: View {
         }
     }
 
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    Picker("List", selection: $selectedTag) {
-                        Text("Inbox").tag("i")
-                        Text("Later").tag("l")
-                    }
-                    .pickerStyle(.segmented)
-                    .listRowBackground(Color.clear)
-                }
+    private var projectSections: [ProjectSection] {
+        var grouped: [String?: [TaggedOutlineItem]] = [:]
+        for item in items {
+            grouped[item.projectTitle, default: []].append(item)
+        }
+        let projects = grouped.keys.compactMap { $0 }
+            .sorted { titleHidingSidebarMarkers($0).localizedCaseInsensitiveCompare(titleHidingSidebarMarkers($1)) == .orderedAscending }
+        var sections = projects.map { project in
+            let projectItems = grouped[project] ?? []
+            return ProjectSection(
+                id: "project:" + project,
+                title: titleHidingSidebarMarkers(project),
+                projectID: projectItems.lazy.filter(\.isFromTodoNode).compactMap(\.projectID).first
+                    ?? projectItems.lazy.compactMap(\.projectID).first,
+                items: projectItems
+            )
+        }
+        if let unassigned = grouped[nil], !unassigned.isEmpty {
+            sections.append(ProjectSection(id: noProjectSectionID, title: "No Project", projectID: nil, items: unassigned))
+        }
+        return sections
+    }
 
+    private var projectOptions: [String] {
+        Array(Set(allTaskItems.compactMap(\.projectTitle)))
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    var body: some View {
+        NavigationStack(path: $projectPath) {
+            List {
                 Section {
                     if items.isEmpty {
                         ContentUnavailableView(
-                            selectedTag == "l" ? "Nothing for Later" : "Inbox Clear",
-                            systemImage: selectedTag == "l" ? "clock" : "tray",
+                            "No Tasks",
+                            systemImage: "checklist",
                             description: Text("Tap + to add a task.")
                         )
                         .listRowBackground(Color.clear)
+                    } else if groupsByProject {
+                        ForEach(projectSections) { section in
+                            projectRow(section)
+                        }
                     } else {
                         ForEach(items) { item in
-                            taskRow(item)
+                            taskRow(item, showsProjectTitle: true)
                         }
                     }
 
-                    addTaskRow
+                    addTaskRow(for: nil)
                 }
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .background(Color.black)
             .navigationTitle("Tasks")
+            .navigationDestination(for: String.self) { sectionID in
+                projectDetail(sectionID)
+            }
             .toolbar {
                 ToolbarItemGroup(placement: .topBarLeading) {
                     Button {
@@ -761,11 +809,12 @@ struct PhoneTasksView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         Toggle("Hide Done", isOn: $hidesCompletedItems)
+                        Toggle("Group by Project", isOn: $groupsByProject)
 
                         Picker("Project", selection: $selectedProjectFilter) {
                             Text("All Projects").tag(ProjectFilter.all)
                             Text("No Project").tag(ProjectFilter.noProject)
-                            ForEach(store.projectOptions(filteredBy: selectedTag), id: \.self) { project in
+                            ForEach(projectOptions, id: \.self) { project in
                                 Text(titleHidingSidebarMarkers(project)).tag(ProjectFilter.project(project))
                             }
                         }
@@ -775,42 +824,135 @@ struct PhoneTasksView: View {
                     .accessibilityLabel("Filter tasks")
                 }
             }
-            .onChange(of: selectedTag) { _, _ in
-                selectedProjectFilter = .all
-                editingItemID = nil
-            }
             .onChange(of: store.items) { _, _ in
                 reconcileTaskUIState()
             }
         }
     }
 
-    private var addTaskRow: some View {
+    /// Adds a task. Inside a TODO project it goes into that TODO node; inside a `~` project it becomes
+    /// an Inbox-tagged child of the project note; otherwise it goes into the Inbox bucket.
+    private func addTaskRow(for section: ProjectSection?) -> some View {
         Button {
-            addTask()
+            addTask(in: section)
         } label: {
-            Label(
-                selectedTag == "l" ? "Add Later Task" : "Add Inbox Task",
-                systemImage: "plus.circle.fill"
-            )
-            .font(.body.weight(.semibold))
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            Label("Add Task", systemImage: "plus.circle.fill")
+                .font(.body.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         }
         .buttonStyle(.plain)
         .containedListRow()
     }
 
-    private func taskRow(_ item: TaggedOutlineItem) -> some View {
+    private func addTask(in section: ProjectSection?) {
+        let newID: UUID
+        if let section, let projectID = section.projectID {
+            newID = store.addChild(to: projectID)
+            if !section.items.contains(where: \.isFromTodoNode) {
+                store.addTag("i", to: newID)
+            }
+        } else {
+            guard let bucketID = store.taskBucketID(filteredBy: "i") else { return }
+            newID = store.addChild(to: bucketID)
+            selectedProjectFilter = .all
+            if section == nil, groupsByProject {
+                projectPath.append(noProjectSectionID)
+            }
+        }
+        editingItemID = newID
+    }
+
+    private func reconcileTaskUIState() {
+        if let editingItemID, !store.containsItem(editingItemID) {
+            self.editingItemID = nil
+        }
+
+        if case .project(let selectedProject) = selectedProjectFilter,
+           !projectOptions.contains(selectedProject) {
+            selectedProjectFilter = .all
+        }
+    }
+
+    private func projectRow(_ section: ProjectSection) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Text(section.title)
+                .font(.body)
+                .foregroundStyle(section.projectID == nil ? .secondary : .primary)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 4) {
+                Text("\(section.items.count)")
+                    .font(.caption.weight(.semibold))
+                    .monospacedDigit()
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+            }
+            .foregroundStyle(.secondary)
+            .frame(minWidth: 32, alignment: .trailing)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            editingItemID = nil
+            projectPath.append(section.id)
+        }
+        .containedListRow()
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .contextMenu {
+            if let projectID = section.projectID {
+                Button("Open Project") {
+                    editingItemID = nil
+                    onOpenItem(projectID)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func projectDetail(_ sectionID: String) -> some View {
+        let section = projectSections.first { $0.id == sectionID }
+        List {
+            if let section {
+                ForEach(section.items) { item in
+                    taskRow(item, showsProjectTitle: false)
+                }
+            }
+            addTaskRow(for: section)
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(Color.black)
+        .navigationTitle(section?.title ?? "Project")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let projectID = section?.projectID {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        editingItemID = nil
+                        onOpenItem(projectID)
+                    } label: {
+                        Image(systemName: "arrow.up.right.square")
+                    }
+                    .accessibilityLabel("Open project")
+                }
+            }
+        }
+    }
+
+    private func taskRow(_ item: TaggedOutlineItem, showsProjectTitle: Bool) -> some View {
         let title = Binding(
             get: { store.title(for: item.id) },
             set: { store.setTitle($0, for: item.id) }
         )
         let isComplete = store.isComplete(item.id)
-        let moveTitle = selectedTag == "l" ? "Inbox" : "Later"
-        let moveIcon = selectedTag == "l" ? "tray" : "clock"
+        let moveTarget = moveTargetTag(for: item)
+        let childCount = item.isFromTodoNode ? store.childCount(for: item.id) : 0
+        // TODO items open themselves like regular outline nodes; other tasks open their parent.
+        let openID = item.isFromTodoNode ? item.id : (item.parentID ?? item.id)
 
         return HStack(alignment: .top, spacing: 8) {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 2) {
                 ReturnSubmittingTextView(
                     text: title,
                     isFocused: editingItemID == item.id,
@@ -829,7 +971,7 @@ struct PhoneTasksView: View {
                 .frame(minHeight: 44)
                 .strikethrough(isComplete)
 
-                if let project = item.projectTitle {
+                if showsProjectTitle, let project = item.projectTitle {
                     Text(titleHidingSidebarMarkers(project))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
@@ -838,15 +980,23 @@ struct PhoneTasksView: View {
 
             Button {
                 editingItemID = nil
-                onOpenItem(item.parentID ?? item.id)
+                onOpenItem(openID)
             } label: {
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 44, height: 44)
+                HStack(spacing: 4) {
+                    if childCount > 0 {
+                        Text("\(childCount)")
+                            .font(.caption.weight(.semibold))
+                            .monospacedDigit()
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                }
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Open note")
+            .accessibilityLabel(childCount > 0 ? "Open note, \(childCount) subitems" : "Open note")
         }
         .contentShape(Rectangle())
         .onTapGesture {
@@ -871,20 +1021,28 @@ struct PhoneTasksView: View {
                 Label("Delete", systemImage: "trash")
             }
 
-            Button {
-                moveTaskToOtherList(item)
-            } label: {
-                Label(moveTitle, systemImage: moveIcon)
+            if let moveTarget {
+                Button {
+                    moveTask(item, to: moveTarget)
+                } label: {
+                    Label(moveTarget == "l" ? "Later" : "Inbox", systemImage: moveTarget == "l" ? "clock" : "tray")
+                }
+                .tint(.blue)
             }
-            .tint(.blue)
         }
         .contextMenu {
+            Button("Open") {
+                editingItemID = nil
+                onOpenItem(item.id)
+            }
             Button("Open Parent") {
                 editingItemID = nil
                 onOpenItem(item.parentID ?? item.id)
             }
-            Button("Move to \(moveTitle)") {
-                moveTaskToOtherList(item)
+            if let moveTarget {
+                Button("Move to \(moveTarget == "l" ? "Later" : "Inbox")") {
+                    moveTask(item, to: moveTarget)
+                }
             }
             Button("Toggle Done") {
                 store.toggleComplete(item.id)
@@ -896,27 +1054,26 @@ struct PhoneTasksView: View {
         }
     }
 
-    private func addTask() {
-        guard let bucketID = store.taskBucketID(filteredBy: selectedTag) else { return }
-        selectedProjectFilter = .all
-        editingItemID = store.addChild(to: bucketID)
+    private func bucketTag(for item: TaggedOutlineItem) -> String? {
+        guard let bucketTitle = item.path.first else { return nil }
+        if bucketTitle.compare(inboxTaskTitle, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame {
+            return "i"
+        }
+        if bucketTitle.compare(laterTaskTitle, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame {
+            return "l"
+        }
+        return nil
     }
 
-    private func reconcileTaskUIState() {
-        if let editingItemID, !store.containsItem(editingItemID) {
-            self.editingItemID = nil
-        }
-
-        if case .project(let selectedProject) = selectedProjectFilter,
-           !store.projectOptions(filteredBy: selectedTag).contains(selectedProject) {
-            selectedProjectFilter = .all
-        }
+    private func supportedTag(for item: TaggedOutlineItem) -> String? {
+        item.tags.first { supportedTags.contains($0.lowercased()) }?.lowercased()
     }
 
-    private func isBucketItem(_ item: TaggedOutlineItem) -> Bool {
-        guard let bucketTitle = item.path.first else { return false }
-        return bucketTitle.compare(inboxTaskTitle, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
-            || bucketTitle.compare(laterTaskTitle, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+    /// The list ("i" or "l") this task can be moved to, or nil for tasks that come from TODO nodes.
+    private func moveTargetTag(for item: TaggedOutlineItem) -> String? {
+        guard !item.isFromTodoNode else { return nil }
+        guard let currentTag = bucketTag(for: item) ?? supportedTag(for: item) else { return nil }
+        return currentTag == "l" ? "i" : "l"
     }
 
     private func submitTaskRow(_ item: TaggedOutlineItem) {
@@ -926,18 +1083,17 @@ struct PhoneTasksView: View {
         }
 
         let newID = store.addSibling(after: item.id)
-        if !isBucketItem(item) {
-            store.addTag(selectedTag, to: newID)
+        if bucketTag(for: item) == nil, !item.isFromTodoNode {
+            store.addTag(supportedTag(for: item) ?? "i", to: newID)
         }
         editingItemID = newID
     }
 
-    private func moveTaskToOtherList(_ item: TaggedOutlineItem) {
-        let targetTag = selectedTag == "l" ? "i" : "l"
-        if isBucketItem(item), let targetBucketID = store.taskBucketID(filteredBy: targetTag) {
+    private func moveTask(_ item: TaggedOutlineItem, to targetTag: String) {
+        if bucketTag(for: item) != nil, let targetBucketID = store.taskBucketID(filteredBy: targetTag) {
             _ = store.move(item.id, to: .child, relativeTo: targetBucketID)
         } else {
-            store.removeTag(selectedTag, from: item.id)
+            store.removeTag(targetTag == "l" ? "i" : "l", from: item.id)
             store.addTag(targetTag, to: item.id)
         }
         editingItemID = nil

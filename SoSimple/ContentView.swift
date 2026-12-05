@@ -14,6 +14,7 @@ private let supportedTags = ["i", "l"]
 private let taskRootTitle = "Tasks"
 private let inboxTaskTitle = "Inbox"
 private let laterTaskTitle = "Later"
+private let todoNodeTitle = "TODO"
 private let outlineItemDragUTType = UTType(exportedAs: "com.th.SoSimple.outline-item-id")
 private let outlineItemDropTypes = [outlineItemDragUTType, UTType.plainText]
 private let outlineItemsPasteboardType = NSPasteboard.PasteboardType("com.th.SoSimple.outline-items-json")
@@ -321,6 +322,9 @@ struct TaggedOutlineItem: Identifiable {
     let tags: [String]
     let path: [String]
     let projectTitle: String?
+    var projectID: UUID? = nil
+    var isFromTodoNode = false
+    var depth = 0
 }
 
 struct OutlineSearchResult: Identifiable {
@@ -693,6 +697,7 @@ final class OutlineStore: ObservableObject {
     private var parentByID: [UUID: UUID] = [:]
     private var childrenByID: [UUID: [OutlineItem]] = [:]
     private var taskItemsCache: [String: [TaggedOutlineItem]] = [:]
+    private var todoProjectParentIDs = Set<UUID>()
     private var pinnedItemsCache: [TaggedOutlineItem]?
     private var searchResultsCache: [OutlineSearchResult]?
     private var pendingSaveWorkItem: DispatchWorkItem?
@@ -818,7 +823,20 @@ final class OutlineStore: ObservableObject {
             return true
         }
 
-        let items = bucketItems + taggedItems
+        var todoItems: [TaggedOutlineItem] = []
+        if tag == "i" {
+            var todoRows: [TaggedOutlineItem] = []
+            var parentIDs = Set<UUID>()
+            appendTodoNodeItems(in: self.items, parent: nil, into: &todoRows, parentIDs: &parentIDs)
+            todoProjectParentIDs = parentIDs
+            todoItems = todoRows.filter { item in
+                guard !seenIDs.contains(item.id) else { return false }
+                seenIDs.insert(item.id)
+                return true
+            }
+        }
+
+        let items = bucketItems + taggedItems + todoItems
         taskItemsCache[tag] = items
         return items
     }
@@ -889,7 +907,12 @@ final class OutlineStore: ObservableObject {
         let newSignature = sidebarCacheSignature(for: title)
 
         isApplyingIncrementalMutation = true
-        shouldInvalidateDerivedCachesAfterIncrementalMutation = oldSignature != newSignature || isTaskSystemTitle(summary.title) || isTaskSystemTitle(title)
+        shouldInvalidateDerivedCachesAfterIncrementalMutation = oldSignature != newSignature
+            || isTaskSystemTitle(summary.title)
+            || isTaskSystemTitle(title)
+            || isTodoNodeTitle(summary.title)
+            || isTodoNodeTitle(title)
+            || todoProjectParentIDs.contains(id)
         let didUpdate = update(id) { item in
             item.title = title
         }
@@ -1361,6 +1384,52 @@ final class OutlineStore: ObservableObject {
             .compare(expectedTitle, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
     }
 
+    private func isTodoNodeTitle(_ title: String) -> Bool {
+        var trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasSuffix(":") {
+            trimmed.removeLast()
+        }
+        return trimmed == todoNodeTitle
+    }
+
+    /// Collects the children of every "TODO" node in the outline (outside the Tasks root)
+    /// as task rows, using the TODO node's parent as the project title.
+    private func appendTodoNodeItems(
+        in source: [OutlineItem],
+        parent: OutlineItem?,
+        into rows: inout [TaggedOutlineItem],
+        parentIDs: inout Set<UUID>
+    ) {
+        for item in source {
+            if parent == nil, isTitle(item.title, equalTo: taskRootTitle) {
+                continue
+            }
+
+            if isTodoNodeTitle(item.title) {
+                guard let parent else { continue }
+                let parentTitle = taskSidebarDisplayTitle(parent.title.trimmingCharacters(in: .whitespacesAndNewlines))
+                parentIDs.insert(parent.id)
+                var todoRows: [TaggedOutlineItem] = []
+                appendTaskItems(
+                    in: item.children,
+                    path: [parentTitle],
+                    parentID: item.id,
+                    inheritedProjectTitle: parentTitle,
+                    inheritedProjectID: item.id,
+                    into: &todoRows
+                )
+                for var row in todoRows {
+                    row.isFromTodoNode = true
+                    row.depth = max(row.path.count - 1, 0)
+                    rows.append(row)
+                }
+                continue
+            }
+
+            appendTodoNodeItems(in: item.children, parent: item, into: &rows, parentIDs: &parentIDs)
+        }
+    }
+
     private func isTaskSystemTitle(_ title: String) -> Bool {
         isTitle(title, equalTo: taskRootTitle)
             || isTitle(title, equalTo: inboxTaskTitle)
@@ -1530,6 +1599,7 @@ final class OutlineStore: ObservableObject {
         path: [String],
         parentID: UUID?,
         inheritedProjectTitle: String?,
+        inheritedProjectID: UUID? = nil,
         filteredBy selectedTag: String?,
         into rows: inout [TaggedOutlineItem]
     ) {
@@ -1538,7 +1608,9 @@ final class OutlineStore: ObservableObject {
             let tags = parsedTags(in: title)
             let displayTitle = title.isEmpty ? "Untitled" : title
             let currentPath = path + [displayTitle]
-            let currentProjectTitle = projectTitle(in: title) ?? inheritedProjectTitle
+            let ownProjectTitle = projectTitle(in: title)
+            let currentProjectTitle = ownProjectTitle ?? inheritedProjectTitle
+            let currentProjectID = ownProjectTitle != nil ? item.id : inheritedProjectID
             let isIncluded = !tags.isEmpty && (
                 selectedTag == nil ||
                 tags.contains { $0.compare(selectedTag ?? "", options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
@@ -1552,7 +1624,8 @@ final class OutlineStore: ObservableObject {
                         title: displayTitle,
                         tags: tags,
                         path: path,
-                        projectTitle: currentProjectTitle
+                        projectTitle: currentProjectTitle,
+                        projectID: currentProjectID
                     )
                 )
             }
@@ -1562,6 +1635,7 @@ final class OutlineStore: ObservableObject {
                 path: currentPath,
                 parentID: item.id,
                 inheritedProjectTitle: currentProjectTitle,
+                inheritedProjectID: currentProjectID,
                 filteredBy: selectedTag,
                 into: &rows
             )
@@ -1573,13 +1647,16 @@ final class OutlineStore: ObservableObject {
         path: [String],
         parentID: UUID?,
         inheritedProjectTitle: String?,
+        inheritedProjectID: UUID? = nil,
         into rows: inout [TaggedOutlineItem]
     ) {
         for item in source {
             let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let displayTitle = title.isEmpty ? "Untitled" : title
             let currentPath = path + [displayTitle]
-            let currentProjectTitle = projectTitle(in: title) ?? inheritedProjectTitle
+            let ownProjectTitle = projectTitle(in: title)
+            let currentProjectTitle = ownProjectTitle ?? inheritedProjectTitle
+            let currentProjectID = ownProjectTitle != nil ? item.id : inheritedProjectID
             rows.append(
                 TaggedOutlineItem(
                     id: item.id,
@@ -1587,7 +1664,8 @@ final class OutlineStore: ObservableObject {
                     title: displayTitle,
                     tags: [],
                     path: path,
-                    projectTitle: currentProjectTitle
+                    projectTitle: currentProjectTitle,
+                    projectID: currentProjectID
                 )
             )
             appendTaskItems(
@@ -1595,6 +1673,7 @@ final class OutlineStore: ObservableObject {
                 path: currentPath,
                 parentID: item.id,
                 inheritedProjectTitle: currentProjectTitle,
+                inheritedProjectID: currentProjectID,
                 into: &rows
             )
         }
@@ -3328,6 +3407,9 @@ struct TagSidebar: View {
     @State private var paneID = UUID()
     @State private var editingItemID: UUID?
     @AppStorage("subnote.hideDone.tasks") private var hidesCompletedItems = false
+    @AppStorage("subnote.groupByProject.tasks") private var groupsByProject = true
+    @AppStorage("subnote.collapsedProjects.tasks") private var collapsedProjectsStorage = ""
+    @AppStorage("subnote.collapsedTodoItems.tasks") private var collapsedTodoItemsStorage = ""
     @State private var selectedProjectFilter = ProjectFilter.all
     @State private var isTaskOptionsPresented = false
     @Environment(\.colorScheme) private var colorScheme
@@ -3335,19 +3417,6 @@ struct TagSidebar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                HStack(spacing: 8) {
-                    ForEach(filterOptions, id: \.tag) { option in
-                        FilterChip(title: option.title, isSelected: selectedTag == option.tag) {
-                            selectedTag = option.tag
-                            if NSEvent.modifierFlags.contains(.command),
-                               let bucketID = store.taskBucketID(filteredBy: option.tag) {
-                                editingItemID = nil
-                                onOpenItem(bucketID)
-                            }
-                        }
-                    }
-                }
-
                 Spacer(minLength: 8)
 
                 projectFilterMenu
@@ -3358,49 +3427,31 @@ struct TagSidebar: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(items) { item in
-                        TaggedTodoRow(
-                            paneID: paneID,
-                            item: item,
-                            title: Binding(
-                                get: { store.title(for: item.id) },
-                                set: { store.setTitle($0, for: item.id) }
-                            ),
-                            isComplete: store.isComplete(item.id),
-                            editingItemID: $editingItemID,
-                            onOpen: {
-                                editingItemID = nil
-                                onOpenItem(item.parentID ?? item.id)
-                            },
-                            onMoveUp: {
-                                if let previousID = previousItem(before: item.id) {
-                                    editingItemID = previousID
+                    if groupsByProject {
+                        ForEach(projectSections, id: \.id) { section in
+                            let isCollapsed = collapsedProjectIDs.contains(section.id)
+                            ProjectSectionHeader(
+                                title: section.title,
+                                count: section.items.count,
+                                isCollapsed: isCollapsed
+                            ) {
+                                if NSEvent.modifierFlags.contains(.command), let projectID = section.projectID {
+                                    editingItemID = nil
+                                    onOpenItem(projectID)
+                                } else {
+                                    toggleProjectCollapsed(section.id)
                                 }
-                            },
-                            onMoveDown: {
-                                if let nextID = nextItem(after: item.id) {
-                                    editingItemID = nextID
-                                }
-                            },
-                            onToggleComplete: {
-                                store.toggleComplete(item.id)
-                            },
-                            onCreateRow: {
-                                let newID = store.addSibling(after: item.id)
-                                if !isBucketItem(item), let selectedTag {
-                                    store.addTag(selectedTag, to: newID)
-                                }
-                                editingItemID = newID
-                            },
-                            onPasteOutline: { pastedItems in
-                                if let pastedID = store.pasteOutline(pastedItems, at: item.id) {
-                                    editingItemID = pastedID
-                                }
-                            },
-                            onDeleteIfEmpty: {
-                                deleteIfEmpty(item.id)
                             }
-                        )
+                            if !isCollapsed {
+                                ForEach(section.items) { item in
+                                    todoRow(for: item, showsProjectTitle: false)
+                                }
+                            }
+                        }
+                    } else {
+                        ForEach(items) { item in
+                            todoRow(for: item, showsProjectTitle: true)
+                        }
                     }
                 }
                 .padding(14)
@@ -3415,6 +3466,62 @@ struct TagSidebar: View {
         .onChange(of: selectedTag) { _, _ in
             selectedProjectFilter = .all
         }
+    }
+
+    private func todoRow(for item: TaggedOutlineItem, showsProjectTitle: Bool) -> some View {
+        TaggedTodoRow(
+            paneID: paneID,
+            item: item,
+            title: Binding(
+                get: { store.title(for: item.id) },
+                set: { store.setTitle($0, for: item.id) }
+            ),
+            isComplete: store.isComplete(item.id),
+            editingItemID: $editingItemID,
+            onOpen: {
+                editingItemID = nil
+                onOpenItem(item.parentID ?? item.id)
+            },
+            onMoveUp: {
+                if let previousID = previousItem(before: item.id) {
+                    editingItemID = previousID
+                }
+            },
+            onMoveDown: {
+                if let nextID = nextItem(after: item.id) {
+                    editingItemID = nextID
+                }
+            },
+            onToggleComplete: {
+                store.toggleComplete(item.id)
+            },
+            onCreateRow: {
+                let newID = store.addSibling(after: item.id)
+                if !isBucketItem(item), !item.isFromTodoNode {
+                    let tag = item.tags.first { supportedTags.contains($0.lowercased()) } ?? "i"
+                    store.addTag(tag, to: newID)
+                }
+                editingItemID = newID
+            },
+            onPasteOutline: { pastedItems in
+                if let pastedID = store.pasteOutline(pastedItems, at: item.id) {
+                    editingItemID = pastedID
+                }
+            },
+            onDeleteIfEmpty: {
+                deleteIfEmpty(item.id)
+            },
+            showsProjectTitle: showsProjectTitle,
+            hasChildren: item.isFromTodoNode && store.childCount(for: item.id) > 0,
+            isCollapsed: collapsedTodoItemIDs.contains(item.id),
+            onToggleCollapsed: {
+                toggleTodoItemCollapsed(item.id)
+            },
+            onCommandOpen: {
+                editingItemID = nil
+                onOpenItem(item.id)
+            }
+        )
     }
 
     private var projectFilterMenu: some View {
@@ -3465,6 +3572,9 @@ struct TagSidebar: View {
                 Toggle("Hide Done", isOn: $hidesCompletedItems)
                     .toggleStyle(.checkbox)
                     .font(.system(size: 13, weight: .semibold))
+                Toggle("Group by Project", isOn: $groupsByProject)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 13, weight: .semibold))
             }
             .padding(12)
             .frame(minWidth: 150, alignment: .leading)
@@ -3475,18 +3585,33 @@ struct TagSidebar: View {
         store.allTags()
     }
 
-    private var filterOptions: [(title: String, tag: String)] {
-        [
-            ("Inbox", "i"),
-            ("Later", "l")
-        ]
+    /// Inbox and Later tasks combined into one list.
+    private var allTaskItems: [TaggedOutlineItem] {
+        var seenIDs = Set<UUID>()
+        return (store.taskItems(filteredBy: "i") + store.taskItems(filteredBy: "l")).filter { item in
+            seenIDs.insert(item.id).inserted
+        }
     }
 
     private var items: [TaggedOutlineItem] {
-        let taskItems = store.taskItems(filteredBy: selectedTag)
+        let taskItems = allTaskItems
+        let collapsedTodoIDs = collapsedTodoItemIDs
+        let todoParentByID = Dictionary(
+            taskItems.filter(\.isFromTodoNode).map { ($0.id, $0.parentID) },
+            uniquingKeysWith: { first, _ in first }
+        )
         return taskItems.filter { item in
             if hidesCompletedItems, store.isComplete(item.id) {
                 return false
+            }
+            if item.isFromTodoNode, !collapsedTodoIDs.isEmpty {
+                var ancestorID = item.parentID
+                while let currentID = ancestorID, let nextID = todoParentByID[currentID] {
+                    if collapsedTodoIDs.contains(currentID) {
+                        return false
+                    }
+                    ancestorID = nextID
+                }
             }
             switch selectedProjectFilter {
             case .all:
@@ -3499,8 +3624,75 @@ struct TagSidebar: View {
         }
     }
 
+    private var projectSections: [(id: String, title: String, projectID: UUID?, items: [TaggedOutlineItem])] {
+        var order: [String?] = []
+        var grouped: [String?: [TaggedOutlineItem]] = [:]
+        for item in items {
+            if grouped[item.projectTitle] == nil {
+                order.append(item.projectTitle)
+            }
+            grouped[item.projectTitle, default: []].append(item)
+        }
+        let projects = order.compactMap { $0 }
+            .sorted { titleHidingSidebarMarkers($0).localizedCaseInsensitiveCompare(titleHidingSidebarMarkers($1)) == .orderedAscending }
+        var sections: [(id: String, title: String, projectID: UUID?, items: [TaggedOutlineItem])] = projects.map { project in
+            let projectItems = grouped[project] ?? []
+            return (
+                id: "project:" + project,
+                title: titleHidingSidebarMarkers(project),
+                projectID: projectItems.lazy.filter(\.isFromTodoNode).compactMap(\.projectID).first
+                    ?? projectItems.lazy.compactMap(\.projectID).first,
+                items: projectItems
+            )
+        }
+        if let unassigned = grouped[nil], !unassigned.isEmpty {
+            sections.append((id: "no-project", title: "No Project", projectID: nil, items: unassigned))
+        }
+        return sections
+    }
+
+    private var displayedItems: [TaggedOutlineItem] {
+        guard groupsByProject else { return items }
+        let collapsed = collapsedProjectIDs
+        return projectSections
+            .filter { !collapsed.contains($0.id) }
+            .flatMap(\.items)
+    }
+
+    private var collapsedTodoItemIDs: Set<UUID> {
+        Set(collapsedTodoItemsStorage.split(separator: "\n").compactMap { UUID(uuidString: String($0)) })
+    }
+
+    private func toggleTodoItemCollapsed(_ id: UUID) {
+        var ids = collapsedTodoItemIDs
+        if ids.contains(id) {
+            ids.remove(id)
+        } else {
+            ids.insert(id)
+        }
+        collapsedTodoItemsStorage = ids.map(\.uuidString).sorted().joined(separator: "\n")
+    }
+
+    private var collapsedProjectIDs: Set<String> {
+        Set(collapsedProjectsStorage.split(separator: "\n").map(String.init))
+    }
+
+    private func toggleProjectCollapsed(_ id: String) {
+        var ids = collapsedProjectIDs
+        if ids.contains(id) {
+            ids.remove(id)
+        } else {
+            ids.insert(id)
+            if let editingItemID,
+               projectSections.first(where: { $0.id == id })?.items.contains(where: { $0.id == editingItemID }) == true {
+                self.editingItemID = nil
+            }
+        }
+        collapsedProjectsStorage = ids.sorted().joined(separator: "\n")
+    }
+
     private var projectOptions: [String] {
-        Array(Set(store.taskItems(filteredBy: selectedTag).compactMap(\.projectTitle)))
+        Array(Set(allTaskItems.compactMap(\.projectTitle)))
             .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
@@ -3537,7 +3729,7 @@ struct TagSidebar: View {
     }
 
     private func nextItem(after id: UUID) -> UUID? {
-        let ids = items.map(\.id)
+        let ids = displayedItems.map(\.id)
         guard let index = ids.firstIndex(of: id), index < ids.index(before: ids.endIndex) else {
             return nil
         }
@@ -3545,7 +3737,7 @@ struct TagSidebar: View {
     }
 
     private func previousItem(before id: UUID) -> UUID? {
-        let ids = items.map(\.id)
+        let ids = displayedItems.map(\.id)
         guard let index = ids.firstIndex(of: id), index > ids.startIndex else {
             return nil
         }
@@ -3572,6 +3764,41 @@ struct FilterChip: View {
     }
 }
 
+struct ProjectSectionHeader: View {
+    let title: String
+    let count: Int
+    let isCollapsed: Bool
+    let onToggle: () -> Void
+
+    var body: some View {
+        Button(action: onToggle) {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .bold))
+                    .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                    .frame(width: 10)
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                if isCollapsed {
+                    Text("\(count)")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.top, 8)
+            .padding(.bottom, 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(isCollapsed ? "Expand project (⌘-click to open)" : "Collapse project (⌘-click to open)")
+    }
+}
+
 struct TaggedTodoRow: View {
     let paneID: UUID
     let item: TaggedOutlineItem
@@ -3586,17 +3813,44 @@ struct TaggedTodoRow: View {
     let onCreateRow: () -> Void
     let onPasteOutline: ([OutlineItem]) -> Void
     let onDeleteIfEmpty: () -> Bool
+    var showsProjectTitle = true
+    var hasChildren = false
+    var isCollapsed = false
+    var onToggleCollapsed: (() -> Void)? = nil
+    var onCommandOpen: (() -> Void)? = nil
 
     var body: some View {
-        let displayProjectTitle = item.projectTitle.map(titleHidingSidebarMarkers)
+        let displayProjectTitle = showsProjectTitle ? item.projectTitle.map(titleHidingSidebarMarkers) : nil
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
+                if item.isFromTodoNode {
+                    Group {
+                        if hasChildren {
+                            Button {
+                                onToggleCollapsed?()
+                            } label: {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                                    .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                                    .frame(width: 14, height: 26)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(isCollapsed ? "Expand" : "Collapse")
+                        } else {
+                            Color.clear
+                                .frame(width: 14, height: 26)
+                        }
+                    }
+                }
+
                 Button(action: onOpen) {
                     Image(systemName: "circle.fill")
                         .font(.system(size: 6))
                         .foregroundStyle(.secondary)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 28, height: 26)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -3615,12 +3869,12 @@ struct TaggedTodoRow: View {
                     onOutdent: {},
                     onToggleComplete: onToggleComplete,
                     onDeleteIfEmpty: onDeleteIfEmpty,
-                    onCommandFocus: onOpen,
+                    onCommandFocus: onCommandOpen ?? onOpen,
                     onBeginEditing: {},
                     wrapsText: true,
                     isComplete: isComplete
                 )
-                .frame(minHeight: 34)
+                .frame(minHeight: 26)
                 .frame(minWidth: 80, maxWidth: .infinity, alignment: .leading)
             }
 
@@ -3630,13 +3884,14 @@ struct TaggedTodoRow: View {
                     .font(.system(size: 12))
                     .foregroundStyle(.gray.opacity(0.7))
                     .lineLimit(2)
-                    .padding(.leading, 34)
+                    .padding(.leading, 28)
                     .padding(.top, 1)
             }
 
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 1)
         .padding(.horizontal, 8)
+        .padding(.leading, CGFloat(item.depth) * 18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
     }

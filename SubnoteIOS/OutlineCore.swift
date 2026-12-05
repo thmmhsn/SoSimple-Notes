@@ -6,6 +6,7 @@ let supportedTags = ["i", "l"]
 let taskRootTitle = "Tasks"
 let inboxTaskTitle = "Inbox"
 let laterTaskTitle = "Later"
+let todoNodeTitle = "TODO"
 let subnoteICloudContainerIdentifier = "iCloud.com.th.SoSimple"
 
 private let hashtagRegex = try? NSRegularExpression(pattern: #"(?<!\S)#([A-Za-z0-9_-]+)"#)
@@ -189,6 +190,9 @@ struct TaggedOutlineItem: Identifiable, Hashable {
     let tags: [String]
     let path: [String]
     let projectTitle: String?
+    var projectID: UUID? = nil
+    var isFromTodoNode = false
+    var depth = 0
 }
 
 struct OutlineSearchResult: Identifiable, Hashable {
@@ -251,6 +255,7 @@ final class OutlineStore: ObservableObject {
     private var parentByID: [UUID: UUID] = [:]
     private var childrenByID: [UUID: [OutlineItem]] = [:]
     private var taskItemsCache: [String: [TaggedOutlineItem]] = [:]
+    private var todoProjectParentIDs = Set<UUID>()
     private var pinnedItemsCache: [TaggedOutlineItem]?
     private var searchResultsCache: [OutlineSearchResult]?
     private var pendingSaveTask: Task<Void, Never>?
@@ -368,7 +373,20 @@ final class OutlineStore: ObservableObject {
             return true
         }
 
-        let items = bucketItems + taggedItems
+        var todoItems: [TaggedOutlineItem] = []
+        if tag == "i" {
+            var todoRows: [TaggedOutlineItem] = []
+            var parentIDs = Set<UUID>()
+            appendTodoNodeItems(in: self.items, parent: nil, into: &todoRows, parentIDs: &parentIDs)
+            todoProjectParentIDs = parentIDs
+            todoItems = todoRows.filter { item in
+                guard !seenIDs.contains(item.id) else { return false }
+                seenIDs.insert(item.id)
+                return true
+            }
+        }
+
+        let items = bucketItems + taggedItems + todoItems
         taskItemsCache[tag] = items
         return items
     }
@@ -444,7 +462,12 @@ final class OutlineStore: ObservableObject {
         let newSignature = sidebarCacheSignature(for: title)
 
         isApplyingIncrementalMutation = true
-        shouldInvalidateDerivedCachesAfterIncrementalMutation = oldSignature != newSignature || isTaskSystemTitle(summary.title) || isTaskSystemTitle(title)
+        shouldInvalidateDerivedCachesAfterIncrementalMutation = oldSignature != newSignature
+            || isTaskSystemTitle(summary.title)
+            || isTaskSystemTitle(title)
+            || isTodoNodeTitle(summary.title)
+            || isTodoNodeTitle(title)
+            || todoProjectParentIDs.contains(id)
         let didUpdate = update(id) { item in
             item.title = title
         }
@@ -936,6 +959,52 @@ final class OutlineStore: ObservableObject {
             .compare(expectedTitle, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
     }
 
+    private func isTodoNodeTitle(_ title: String) -> Bool {
+        var trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasSuffix(":") {
+            trimmed.removeLast()
+        }
+        return trimmed == todoNodeTitle
+    }
+
+    /// Collects the descendants of every uppercase "TODO" node in the outline (outside the Tasks root)
+    /// as task rows, using the TODO node's parent as the project.
+    private func appendTodoNodeItems(
+        in source: [OutlineItem],
+        parent: OutlineItem?,
+        into rows: inout [TaggedOutlineItem],
+        parentIDs: inout Set<UUID>
+    ) {
+        for item in source {
+            if parent == nil, isTitle(item.title, equalTo: taskRootTitle) {
+                continue
+            }
+
+            if isTodoNodeTitle(item.title) {
+                guard let parent else { continue }
+                let parentTitle = taskSidebarDisplayTitle(parent.title.trimmingCharacters(in: .whitespacesAndNewlines))
+                parentIDs.insert(parent.id)
+                var todoRows: [TaggedOutlineItem] = []
+                appendTaskItems(
+                    in: item.children,
+                    path: [parentTitle],
+                    parentID: item.id,
+                    inheritedProjectTitle: parentTitle,
+                    inheritedProjectID: item.id,
+                    into: &todoRows
+                )
+                for var row in todoRows {
+                    row.isFromTodoNode = true
+                    row.depth = max(row.path.count - 1, 0)
+                    rows.append(row)
+                }
+                continue
+            }
+
+            appendTodoNodeItems(in: item.children, parent: item, into: &rows, parentIDs: &parentIDs)
+        }
+    }
+
     private func isTaskSystemTitle(_ title: String) -> Bool {
         isTitle(title, equalTo: taskRootTitle)
             || isTitle(title, equalTo: inboxTaskTitle)
@@ -1059,6 +1128,7 @@ final class OutlineStore: ObservableObject {
         path: [String],
         parentID: UUID?,
         inheritedProjectTitle: String?,
+        inheritedProjectID: UUID? = nil,
         filteredBy selectedTag: String?,
         into rows: inout [TaggedOutlineItem]
     ) {
@@ -1067,7 +1137,9 @@ final class OutlineStore: ObservableObject {
             let tags = parsedTags(in: title)
             let displayTitle = title.isEmpty ? "Untitled" : title
             let currentPath = path + [displayTitle]
-            let currentProjectTitle = projectTitle(in: title) ?? inheritedProjectTitle
+            let ownProjectTitle = projectTitle(in: title)
+            let currentProjectTitle = ownProjectTitle ?? inheritedProjectTitle
+            let currentProjectID = ownProjectTitle != nil ? item.id : inheritedProjectID
             let isIncluded = !tags.isEmpty && (
                 selectedTag == nil ||
                 tags.contains { $0.compare(selectedTag ?? "", options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
@@ -1081,7 +1153,8 @@ final class OutlineStore: ObservableObject {
                         title: displayTitle,
                         tags: tags,
                         path: path,
-                        projectTitle: currentProjectTitle
+                        projectTitle: currentProjectTitle,
+                        projectID: currentProjectID
                     )
                 )
             }
@@ -1091,6 +1164,7 @@ final class OutlineStore: ObservableObject {
                 path: currentPath,
                 parentID: item.id,
                 inheritedProjectTitle: currentProjectTitle,
+                inheritedProjectID: currentProjectID,
                 filteredBy: selectedTag,
                 into: &rows
             )
@@ -1102,13 +1176,16 @@ final class OutlineStore: ObservableObject {
         path: [String],
         parentID: UUID?,
         inheritedProjectTitle: String?,
+        inheritedProjectID: UUID? = nil,
         into rows: inout [TaggedOutlineItem]
     ) {
         for item in source {
             let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let displayTitle = title.isEmpty ? "Untitled" : title
             let currentPath = path + [displayTitle]
-            let currentProjectTitle = projectTitle(in: title) ?? inheritedProjectTitle
+            let ownProjectTitle = projectTitle(in: title)
+            let currentProjectTitle = ownProjectTitle ?? inheritedProjectTitle
+            let currentProjectID = ownProjectTitle != nil ? item.id : inheritedProjectID
             rows.append(
                 TaggedOutlineItem(
                     id: item.id,
@@ -1116,7 +1193,8 @@ final class OutlineStore: ObservableObject {
                     title: displayTitle,
                     tags: [],
                     path: path,
-                    projectTitle: currentProjectTitle
+                    projectTitle: currentProjectTitle,
+                    projectID: currentProjectID
                 )
             )
             appendTaskItems(
@@ -1124,6 +1202,7 @@ final class OutlineStore: ObservableObject {
                 path: currentPath,
                 parentID: item.id,
                 inheritedProjectTitle: currentProjectTitle,
+                inheritedProjectID: currentProjectID,
                 into: &rows
             )
         }
