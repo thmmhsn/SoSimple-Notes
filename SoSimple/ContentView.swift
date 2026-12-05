@@ -3961,37 +3961,34 @@ struct TaggedTodoRow: View {
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
-                if item.isFromTodoNode {
-                    Group {
-                        if hasChildren {
-                            Button {
-                                onToggleCollapsed?()
-                            } label: {
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(.secondary)
-                                    .rotationEffect(.degrees(isCollapsed ? 0 : 90))
-                                    .frame(width: 14, height: 26)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .help(isCollapsed ? "Expand" : "Collapse")
+                if item.isFromTodoNode && hasChildren {
+                    Button {
+                        if NSEvent.modifierFlags.contains(.command) {
+                            (onCommandOpen ?? onOpen)()
                         } else {
-                            Color.clear
-                                .frame(width: 14, height: 26)
+                            onToggleCollapsed?()
                         }
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                            .frame(width: 28, height: 26)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .help(isCollapsed ? "Expand (⌘-click to open)" : "Collapse (⌘-click to open)")
+                } else {
+                    Button(action: onOpen) {
+                        Image(systemName: "circle.fill")
+                            .font(.system(size: 6))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 26)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open note")
                 }
-
-                Button(action: onOpen) {
-                    Image(systemName: "circle.fill")
-                        .font(.system(size: 6))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 26)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Open note")
 
                 OutlineTextField(
                     paneID: paneID,
