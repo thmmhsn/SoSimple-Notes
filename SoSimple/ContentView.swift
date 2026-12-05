@@ -2235,6 +2235,10 @@ struct ContentView: View {
                     rowFrames = frames
                 }
             }
+            // Zooming swaps in a different (often much shorter) list. Without a fresh
+            // identity the scroll view keeps the old offset and lazy layout, leaving the
+            // zoomed note scrolled out of view so the pane looks empty.
+            .id(focusedItemID)
         }
     }
 
