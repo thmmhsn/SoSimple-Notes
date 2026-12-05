@@ -3905,25 +3905,27 @@ struct ProjectSectionHeader: View {
 
     var body: some View {
         Button(action: onToggle) {
-            HStack(spacing: 6) {
+            HStack(spacing: 0) {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.secondary)
                     .rotationEffect(.degrees(isCollapsed ? 0 : 90))
-                    .frame(width: 10)
+                    .frame(width: 28, height: 26)
                 Text(title)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 16))
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
                 if isCollapsed {
                     Text("\(count)")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.tertiary)
+                        .padding(.leading, 6)
                 }
                 Spacer(minLength: 0)
             }
-            .foregroundStyle(.secondary)
+            .frame(minHeight: 26)
+            .padding(.vertical, 1)
             .padding(.horizontal, 8)
-            .padding(.top, 8)
-            .padding(.bottom, 2)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
