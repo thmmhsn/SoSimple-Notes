@@ -60,6 +60,10 @@ struct SoSimpleApp: App {
                 .keyboardShortcut("i", modifiers: .command)
             }
         }
+
+        Settings {
+            AISettingsView()
+        }
     }
 }
 

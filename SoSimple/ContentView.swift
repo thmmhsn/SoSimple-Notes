@@ -508,9 +508,9 @@ private enum AINodeEditError: LocalizedError {
         case .missingNode:
             return "Select or focus a note before editing with AI."
         case .ollamaUnavailable:
-            return "Could not reach Ollama at \(OllamaNodeEditor.baseURL.absoluteString). Install it (brew install ollama) and start it with `ollama serve`."
+            return "Could not reach Ollama at \(OllamaNodeEditor.baseURL.absoluteString). Open Settings (⌘,) to install or start Ollama."
         case .modelMissing(let model):
-            return "The model \(model) is not installed. Run `ollama pull \(model)` and try again."
+            return "The model \(model) is not downloaded. Open Settings (⌘,) to download it."
         case .failed(let message):
             return message.isEmpty ? "The local model could not edit this note." : message
         case .invalidResponse:
@@ -522,7 +522,7 @@ private enum AINodeEditError: LocalizedError {
 /// Edits a focused note directly with a local Ollama model (qwen3.5:9b by default).
 /// Override with the `OllamaModel` / `OllamaHost` user defaults or the
 /// `SUBNOTE_OLLAMA_MODEL` / `OLLAMA_HOST` environment variables.
-private enum OllamaNodeEditor {
+enum OllamaNodeEditor {
     static let defaultModel = "qwen3.5:9b"
 
     static var model: String {
