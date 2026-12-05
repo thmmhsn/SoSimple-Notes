@@ -97,6 +97,27 @@ source += r'''
         precondition(store.move(c.id, to: .child, relativeTo: b.id))
         testUndoManager.endUndoGrouping()
         precondition(store.item(for: b.id)?.children.map(\.id) == [c.id])
+
+        // Cut then paste: removed notes come back after the anchor, and an
+        // empty anchor with sub-notes keeps them instead of being overwritten.
+        let cutParent = OutlineItem(title: "Cut", children: [OutlineItem(title: "Child")])
+        let emptyWithChildren = OutlineItem(title: "", children: [OutlineItem(title: "Keep")])
+        let anchor = OutlineItem(title: "Anchor")
+        let pasteStore = OutlineStore(testItems: [anchor, cutParent, emptyWithChildren])
+        testUndoManager.beginUndoGrouping()
+        let cutCopies = pasteStore.copyableItems(for: [cutParent.id, cutParent.children[0].id])
+        precondition(cutCopies.map(\.id) == [cutParent.id], "Copy must include only selected roots")
+        pasteStore.removeItems(with: [cutParent.id, cutParent.children[0].id], actionName: "Cut Notes")
+        precondition(pasteStore.items.map(\.id) == [anchor.id, emptyWithChildren.id])
+        precondition(pasteStore.pasteOutline(cutCopies, at: anchor.id) == cutParent.id)
+        precondition(pasteStore.items.map(\.id) == [anchor.id, cutParent.id, emptyWithChildren.id])
+        let pasted = OutlineItem(title: "Pasted")
+        precondition(pasteStore.pasteOutline([pasted], at: emptyWithChildren.id) == pasted.id)
+        precondition(pasteStore.item(for: emptyWithChildren.id)?.children.map(\.title) == ["Keep"])
+        let emptyStore = OutlineStore(testItems: [])
+        precondition(emptyStore.pasteOutline([pasted], intoChildrenOf: nil) == pasted.id)
+        precondition(emptyStore.items.map(\.id) == [pasted.id])
+        testUndoManager.endUndoGrouping()
         print("Outline move regression checks passed")
     }
 }

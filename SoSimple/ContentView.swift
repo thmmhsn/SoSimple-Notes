@@ -1054,7 +1054,10 @@ final class OutlineStore: ObservableObject {
         guard !pastedItems.isEmpty else { return nil }
         recordUndoSnapshot(actionName: "Paste Notes")
 
-        if title(for: id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        // Only fill in an empty anchor when it has no sub-notes of its own;
+        // replacing its children would silently drop existing notes.
+        if title(for: id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           childCount(for: id) == 0 {
             var remainingItems = pastedItems
             let firstItem = remainingItems.removeFirst()
             update(id) { item in
@@ -1074,6 +1077,24 @@ final class OutlineStore: ObservableObject {
         }
 
         items.append(contentsOf: pastedItems)
+        return pastedItems.first?.id
+    }
+
+    /// Appends pasted items to the end of `parentID`'s children, or to the
+    /// root list when `parentID` is nil.
+    func pasteOutline(_ pastedItems: [OutlineItem], intoChildrenOf parentID: UUID?) -> UUID? {
+        guard !pastedItems.isEmpty else { return nil }
+        guard let parentID else {
+            recordUndoSnapshot(actionName: "Paste Notes")
+            items.append(contentsOf: pastedItems)
+            return pastedItems.first?.id
+        }
+        guard itemSummaries[parentID] != nil else { return nil }
+        recordUndoSnapshot(actionName: "Paste Notes")
+        update(parentID) { item in
+            item.isExpanded = true
+            item.children.append(contentsOf: pastedItems)
+        }
         return pastedItems.first?.id
     }
 
@@ -1171,10 +1192,10 @@ final class OutlineStore: ObservableObject {
         return remove(id, from: &items) != nil
     }
 
-    func removeItems(with ids: Set<UUID>) {
+    func removeItems(with ids: Set<UUID>, actionName: String? = nil) {
         guard !ids.isEmpty else { return }
         guard ids.contains(where: { itemSummaries[$0] != nil }) else { return }
-        recordUndoSnapshot(actionName: ids.count == 1 ? "Delete Note" : "Delete Notes")
+        recordUndoSnapshot(actionName: actionName ?? (ids.count == 1 ? "Delete Note" : "Delete Notes"))
         removeItems(with: ids, from: &items)
     }
 
@@ -1993,6 +2014,7 @@ struct ContentView: View {
                     paneID: paneID,
                     editingItemID: $editingItemID,
                     selectedItemIDs: $selectedItemIDs,
+                    isOutlineEmpty: visibleItems.isEmpty,
                     onMoveUp: { id in
                         if let previousID = previousVisibleItem(before: id) {
                             editingItemID = previousID
@@ -2334,12 +2356,43 @@ struct ContentView: View {
     private func cutSelectedOutlineItems() -> Bool {
         guard !selectedItemIDs.isEmpty, copyCurrentOutlineItems() else { return false }
 
-        store.removeItems(with: selectedItemIDs)
+        let cutIDs = selectedItemIDs
+        let nextEditingID = itemToEditAfterRemoving(cutIDs)
+        store.removeItems(with: cutIDs, actionName: cutIDs.count == 1 ? "Cut Note" : "Cut Notes")
         selectedItemIDs = []
-        editingItemID = nil
         isFocusedTitleEditing = false
-        onAIContextChange(aiContextItemID(preferred: focusedItemID))
+        // Keep the cursor next to where the notes were so ⌘V pastes them back
+        // in place (or somewhere else after moving the cursor).
+        editingItemID = nextEditingID
+        onAIContextChange(aiContextItemID(preferred: nextEditingID ?? focusedItemID))
         return true
+    }
+
+    /// The visible row closest to the removed rows that survives removal:
+    /// the row just above the first removed row, or else the first row below
+    /// that is not inside a removed subtree.
+    private func itemToEditAfterRemoving(_ removedIDs: Set<UUID>) -> UUID? {
+        let ids = visibleItems.map(\.id)
+        guard let firstRemovedIndex = ids.firstIndex(where: { removedIDs.contains($0) }) else {
+            return nil
+        }
+        if firstRemovedIndex > ids.startIndex {
+            return ids[ids.index(before: firstRemovedIndex)]
+        }
+        return ids[firstRemovedIndex...].first { id in
+            !isRemoved(id, removedIDs: removedIDs)
+        }
+    }
+
+    private func isRemoved(_ id: UUID, removedIDs: Set<UUID>) -> Bool {
+        var currentID: UUID? = id
+        while let checkedID = currentID {
+            if removedIDs.contains(checkedID) {
+                return true
+            }
+            currentID = store.parentID(for: checkedID)
+        }
+        return false
     }
 
     private func pasteOutlineAfterSelection() -> Bool {
@@ -2351,12 +2404,22 @@ struct ContentView: View {
            !text.contains("\r") {
             pastedItems = [OutlineItem(title: text)]
         }
-        guard let anchorID = lastSelectedRootItemID, !pastedItems.isEmpty else { return false }
-        guard let pastedID = store.pasteOutline(pastedItems, at: anchorID) else {
-            return false
+        guard !pastedItems.isEmpty else { return false }
+
+        let pastedID: UUID?
+        if let anchorID = lastSelectedRootItemID {
+            pastedID = store.pasteOutline(pastedItems, at: anchorID)
+        } else if selectedItemIDs.isEmpty, visibleItems.isEmpty {
+            // Nothing left to anchor to (e.g. every note in this view was cut):
+            // paste into the current view.
+            pastedID = store.pasteOutline(pastedItems, intoChildrenOf: focusedItemID)
+        } else {
+            pastedID = nil
         }
+        guard let pastedID else { return false }
 
         selectedItemIDs = []
+        collapsedItemIDs.remove(pastedID)
         editingItemID = pastedID
         onAIContextChange(aiContextItemID(preferred: pastedID))
         return true
@@ -4767,6 +4830,7 @@ struct RowKeyboardMonitor: NSViewRepresentable {
     let paneID: UUID
     @Binding var editingItemID: UUID?
     @Binding var selectedItemIDs: Set<UUID>
+    let isOutlineEmpty: Bool
     let onMoveUp: (UUID) -> Void
     let onMoveDown: (UUID) -> Void
     let onDeleteIfEmpty: (UUID) -> Bool
@@ -4785,6 +4849,7 @@ struct RowKeyboardMonitor: NSViewRepresentable {
         view.paneID = paneID
         view.editingItemID = editingItemID
         view.selectedItemIDs = selectedItemIDs
+        view.isOutlineEmpty = isOutlineEmpty
         view.onMoveUp = onMoveUp
         view.onMoveDown = onMoveDown
         view.onDeleteIfEmpty = onDeleteIfEmpty
@@ -4798,6 +4863,7 @@ struct RowKeyboardMonitor: NSViewRepresentable {
         var paneID: UUID?
         var editingItemID: UUID?
         var selectedItemIDs = Set<UUID>()
+        var isOutlineEmpty = false
         var onMoveUp: ((UUID) -> Void)?
         var onMoveDown: ((UUID) -> Void)?
         var onDeleteIfEmpty: ((UUID) -> Bool)?
@@ -4832,6 +4898,16 @@ struct RowKeyboardMonitor: NSViewRepresentable {
                     if self.isPasteShortcut(event) {
                         return self.onPasteOutline?() == true ? nil : event
                     }
+                }
+
+                // An empty view has no row to paste into; let ⌘V add the
+                // clipboard notes as long as no text field is being edited.
+                if shortcutFlags == [.command],
+                   self.selectedItemIDs.isEmpty,
+                   self.isOutlineEmpty,
+                   self.isPasteShortcut(event),
+                   !(self.window?.firstResponder is NSText) {
+                    return self.onPasteOutline?() == true ? nil : event
                 }
 
                 if self.isCopyShortcut(event) {
