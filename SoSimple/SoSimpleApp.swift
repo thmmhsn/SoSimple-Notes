@@ -21,6 +21,7 @@ struct SoSimpleApp: App {
         WindowGroup {
             WorkspaceView(store: store)
         }
+        .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(after: .pasteboard) {
                 Button("Copy Selection") {
@@ -100,9 +101,9 @@ final class NativeTabController: NSObject, NSWindowDelegate {
 
     private func configure(_ window: NSWindow) {
         window.title = "Subnote"
-        window.titleVisibility = .visible
-        window.titlebarAppearsTransparent = false
-        window.styleMask.remove(.fullSizeContentView)
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.styleMask.insert(.fullSizeContentView)
         window.tabbingMode = .preferred
         window.tabbingIdentifier = "SubnoteOutlineWindow"
     }

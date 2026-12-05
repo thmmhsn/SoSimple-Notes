@@ -2630,75 +2630,19 @@ struct WorkspaceView: View {
 
     var body: some View {
         ZStack {
-            HStack(spacing: 0) {
-                if isPinnedSidebarEnabled {
-                    PinnedSidebar(
-                        store: store,
-                        hidesCompletedItems: hidesCompletedGlobally,
-                        onOpenItem: { id in
-                            mainFocusRequest = id
-                        }
-                    )
-                    .frame(width: 240)
-                    // Sits directly on the dark gray chrome, so keep its text legible in light mode.
-                    .environment(\.colorScheme, .dark)
-                }
-
-                Group {
-                    if isSplitViewEnabled {
-                        HSplitView {
-                            ContentView(
-                                store: store,
-                                minimumWidth: 320,
-                                updatesWindowTitle: false,
-                                focusRequest: $mainFocusRequest,
-                                hidesCompletedItems: hidesCompletedGlobally,
-                                onAIContextChange: { id in
-                                    activeAIItemID = id
-                                }
-                            )
-                            ContentView(
-                                store: store,
-                                minimumWidth: 320,
-                                updatesWindowTitle: false,
-                                hidesCompletedItems: hidesCompletedGlobally,
-                                onAIContextChange: { id in
-                                    activeAIItemID = id
-                                }
-                            )
-                        }
-                        .background(WindowTabConfigurator(title: "Split View"))
-                    } else {
-                        ContentView(
-                            store: store,
-                            focusRequest: $mainFocusRequest,
-                            hidesCompletedItems: hidesCompletedGlobally,
-                            onAIContextChange: { id in
-                                activeAIItemID = id
-                            }
-                        )
-                    }
-                }
-                .workspacePanel()
-                .padding(.leading, isPinnedSidebarEnabled ? 0 : WorkspacePanelStyle.inset)
-                .padding(.trailing, WorkspacePanelStyle.inset)
-                .padding(.vertical, WorkspacePanelStyle.inset)
-
-                if isTaskSidebarEnabled {
-                    TagSidebar(
-                        store: store,
-                        selectedTag: $selectedSidebarTag,
-                        onOpenItem: { id in
-                            mainFocusRequest = id
-                        }
-                    )
-                    .frame(width: 340)
-                    .workspacePanel()
-                    .padding(.trailing, WorkspacePanelStyle.inset)
-                    .padding(.vertical, WorkspacePanelStyle.inset)
-                }
+            GeometryReader { proxy in
+                // The window title bar is hidden and transparent, so content runs up to the traffic
+                // lights. Anything above the title bar (e.g. the native tab bar) still pushes content down.
+                let extraTopInset = max(0, proxy.safeAreaInsets.top - WorkspacePanelStyle.titlebarHeight)
+                workspacePanels(clearsTrafficLights: extraTopInset == 0)
+                    .padding(.top, extraTopInset)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .ignoresSafeArea(.container, edges: .top)
             }
-            .background(WorkspacePanelStyle.chromeBackground(for: colorScheme))
+            .background(
+                WorkspacePanelStyle.chromeBackground(for: colorScheme)
+                    .ignoresSafeArea()
+            )
 
             if isSearchPresented {
                 SpotlightSearchView(
@@ -2762,60 +2706,175 @@ struct WorkspaceView: View {
             AIEditDiffSheet(store: store, proposal: proposal)
         }
         .frame(minWidth: 920, minHeight: 520)
-        .toolbar {
-            Button {
-                isPinnedSidebarEnabled.toggle()
-            } label: {
-                Label(
-                    isPinnedSidebarEnabled ? "Hide Pins" : "Show Pins",
-                    systemImage: "pin"
-                )
-            }
-            .help(isPinnedSidebarEnabled ? "Hide Pins (⌘P)" : "Show Pins (⌘P)")
+    }
 
-            Button {
-                isTaskSidebarEnabled.toggle()
-            } label: {
-                Label(
-                    isTaskSidebarEnabled ? "Hide Tasks" : "Show Tasks",
-                    systemImage: "checklist"
-                )
+    @ViewBuilder
+    private func workspacePanels(clearsTrafficLights: Bool) -> some View {
+        HStack(spacing: 0) {
+            if isPinnedSidebarEnabled {
+                VStack(alignment: .leading, spacing: 0) {
+                    windowControls(clearsTrafficLights: clearsTrafficLights)
+                    PinnedSidebar(
+                        store: store,
+                        hidesCompletedItems: hidesCompletedGlobally,
+                        onOpenItem: { id in
+                            mainFocusRequest = id
+                        }
+                    )
+                }
+                .frame(width: 240)
+                // Sits directly on the dark gray chrome, so keep its text legible in light mode.
+                .environment(\.colorScheme, .dark)
             }
-            .help(isTaskSidebarEnabled ? "Hide Tasks (⌘I)" : "Show Tasks (⌘I)")
 
-            Button {
-                hidesCompletedGlobally.toggle()
-            } label: {
-                Label(
-                    hidesCompletedGlobally ? "Show Done" : "Hide Done",
-                    systemImage: hidesCompletedGlobally ? "checkmark.circle.fill" : "checkmark.circle"
-                )
+            VStack(alignment: .leading, spacing: 0) {
+                if !isPinnedSidebarEnabled {
+                    // No left sidebar to host the controls, so keep them in the chrome above the editor.
+                    windowControls(clearsTrafficLights: clearsTrafficLights)
+                        .environment(\.colorScheme, .dark)
+                        .padding(.bottom, -WorkspacePanelStyle.inset)
+                }
+
+                editorPanels
+                    .workspacePanel()
+                    .padding(.leading, isPinnedSidebarEnabled ? 0 : WorkspacePanelStyle.inset)
+                    .padding(.trailing, WorkspacePanelStyle.inset)
+                    .padding(.vertical, WorkspacePanelStyle.inset)
             }
-            .help(hidesCompletedGlobally ? "Show completed notes globally" : "Hide completed notes globally")
 
-            Button {
-                isSplitViewEnabled.toggle()
-            } label: {
-                Label(
-                    isSplitViewEnabled ? "Close Split View" : "Open Split View",
-                    systemImage: isSplitViewEnabled ? "rectangle" : "rectangle.split.2x1"
+            if isTaskSidebarEnabled {
+                TagSidebar(
+                    store: store,
+                    selectedTag: $selectedSidebarTag,
+                    onOpenItem: { id in
+                        mainFocusRequest = id
+                    }
                 )
+                .frame(width: 340)
+                .workspacePanel()
+                .padding(.trailing, WorkspacePanelStyle.inset)
+                .padding(.vertical, WorkspacePanelStyle.inset)
             }
-            .help(isSplitViewEnabled ? "Close Split View" : "Open Split View")
-
-            SyncStatusIndicator(monitor: store.syncMonitor)
-                .padding(.horizontal, 6)
         }
+    }
+
+    @ViewBuilder
+    private var editorPanels: some View {
+        if isSplitViewEnabled {
+            HSplitView {
+                ContentView(
+                    store: store,
+                    minimumWidth: 320,
+                    updatesWindowTitle: false,
+                    focusRequest: $mainFocusRequest,
+                    hidesCompletedItems: hidesCompletedGlobally,
+                    onAIContextChange: { id in
+                        activeAIItemID = id
+                    }
+                )
+                ContentView(
+                    store: store,
+                    minimumWidth: 320,
+                    updatesWindowTitle: false,
+                    hidesCompletedItems: hidesCompletedGlobally,
+                    onAIContextChange: { id in
+                        activeAIItemID = id
+                    }
+                )
+            }
+            .background(WindowTabConfigurator(title: "Split View"))
+        } else {
+            ContentView(
+                store: store,
+                focusRequest: $mainFocusRequest,
+                hidesCompletedItems: hidesCompletedGlobally,
+                onAIContextChange: { id in
+                    activeAIItemID = id
+                }
+            )
+        }
+    }
+
+    private func windowControls(clearsTrafficLights: Bool) -> some View {
+        HStack(spacing: 2) {
+            WindowControlButton(
+                systemImage: isPinnedSidebarEnabled ? "pin.fill" : "pin",
+                help: isPinnedSidebarEnabled ? "Hide Pins (⌘P)" : "Show Pins (⌘P)"
+            ) {
+                isPinnedSidebarEnabled.toggle()
+            }
+
+            WindowControlButton(
+                systemImage: "checklist",
+                isActive: isTaskSidebarEnabled,
+                help: isTaskSidebarEnabled ? "Hide Tasks (⌘I)" : "Show Tasks (⌘I)"
+            ) {
+                isTaskSidebarEnabled.toggle()
+            }
+
+            WindowControlButton(
+                systemImage: hidesCompletedGlobally ? "checkmark.circle.fill" : "checkmark.circle",
+                help: hidesCompletedGlobally ? "Show completed notes globally" : "Hide completed notes globally"
+            ) {
+                hidesCompletedGlobally.toggle()
+            }
+
+            WindowControlButton(
+                systemImage: isSplitViewEnabled ? "rectangle" : "rectangle.split.2x1",
+                help: isSplitViewEnabled ? "Close Split View" : "Open Split View"
+            ) {
+                isSplitViewEnabled.toggle()
+            }
+
+            SyncStatusIndicator(monitor: store.syncMonitor, showsTitle: false)
+                .font(.system(size: 12))
+                .frame(width: 24, height: 24)
+        }
+        .padding(.leading, clearsTrafficLights ? WorkspacePanelStyle.trafficLightsWidth : 10)
+        .padding(.trailing, 8)
+        .frame(height: WorkspacePanelStyle.titlebarHeight + 8, alignment: .center)
     }
 }
 
 enum WorkspacePanelStyle {
     static let inset: CGFloat = 8
+    /// Height of a standard title bar (no toolbar, no tab bar).
+    static let titlebarHeight: CGFloat = NSWindow.frameRect(
+        forContentRect: .zero,
+        styleMask: [.titled]
+    ).height
+    /// Horizontal space reserved for the close / minimise / zoom buttons.
+    static let trafficLightsWidth: CGFloat = 78
     static let cornerRadius: CGFloat = 10
 
     /// Dark gray chrome behind the rounded panels, used in both light and dark mode.
     static func chromeBackground(for colorScheme: ColorScheme) -> Color {
         Color(white: 0.2)
+    }
+}
+
+private struct WindowControlButton: View {
+    let systemImage: String
+    var isActive = false
+    let help: String
+    let action: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 13, weight: .regular))
+                .foregroundStyle(isActive ? Color.primary : Color.secondary)
+                .frame(width: 26, height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.primary.opacity(isHovering ? 0.1 : 0))
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .onHover { isHovering = $0 }
     }
 }
 
@@ -5239,9 +5298,9 @@ struct WindowTabConfigurator: NSViewRepresentable {
         func configureWindow() {
             guard let window else { return }
             window.title = title
-            window.titleVisibility = .visible
-            window.titlebarAppearsTransparent = false
-            window.styleMask.remove(.fullSizeContentView)
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.styleMask.insert(.fullSizeContentView)
             window.tabbingMode = .preferred
             window.tabbingIdentifier = "SubnoteOutlineWindow"
         }
