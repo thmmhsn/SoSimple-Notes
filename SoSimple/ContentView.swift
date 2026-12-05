@@ -3723,6 +3723,11 @@ struct TagSidebar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
+                Text("Tasks")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
                 Spacer(minLength: 8)
 
                 projectFilterMenu
