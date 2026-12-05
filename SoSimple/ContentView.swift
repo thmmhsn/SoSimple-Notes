@@ -2962,7 +2962,6 @@ private struct WorkspacePanelModifier: ViewModifier {
                     lineWidth: 1
                 )
             )
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.08), radius: 3, y: 1)
     }
 }
 
