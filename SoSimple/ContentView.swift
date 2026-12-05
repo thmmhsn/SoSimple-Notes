@@ -4173,8 +4173,10 @@ struct OutlineRow: View {
     var canAcceptDrop: (UUID) -> Bool = { _ in true }
 
     var body: some View {
+        let isEditing = editingItemID == item.id
+
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 0) {
+            HStack(alignment: .top, spacing: 0) {
                 Color.clear
                     .frame(width: CGFloat(item.depth) * 28)
 
@@ -4219,9 +4221,10 @@ struct OutlineRow: View {
                     onOptionFocus: onFocus,
                     onBeginEditing: onRowInteraction,
                     onCommandSelect: onToggleSelection,
+                    wrapsText: isEditing,
                     isComplete: isComplete
                 )
-                .frame(height: 34)
+                .frame(minHeight: 34, maxHeight: isEditing ? nil : 34)
                 .frame(minWidth: 80, maxWidth: .infinity, alignment: .leading)
             }
 
@@ -4461,6 +4464,9 @@ struct OutlineTextField: NSViewRepresentable {
         textView.onOptionFocus = onOptionFocus
         textView.onCommandSelect = onCommandSelect
         textView.onBeginEditing = onBeginEditing
+        textView.onDidBecomeFirstResponder = { [weak coordinator = context.coordinator] in
+            coordinator?.markAsEditing()
+        }
         applyCompletionStyle(to: textView)
         return textView
     }
@@ -4485,6 +4491,9 @@ struct OutlineTextField: NSViewRepresentable {
         textView.onOptionFocus = onOptionFocus
         textView.onCommandSelect = onCommandSelect
         textView.onBeginEditing = onBeginEditing
+        textView.onDidBecomeFirstResponder = { [weak coordinator = context.coordinator] in
+            coordinator?.markAsEditing()
+        }
         textView.delegate = context.coordinator
         configureWrapping(for: textView)
         applyCompletionStyle(to: textView)
@@ -4504,6 +4513,23 @@ struct OutlineTextField: NSViewRepresentable {
         Coordinator(self)
     }
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView textView: KeyHandlingTextView, context: Context) -> CGSize? {
+        guard wrapsText,
+              let width = proposal.width, width.isFinite, width > 0,
+              let textContainer = textView.textContainer,
+              let layoutManager = textView.layoutManager
+        else { return nil }
+
+        let measuringSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+        if textContainer.containerSize != measuringSize {
+            textContainer.containerSize = measuringSize
+        }
+        layoutManager.ensureLayout(for: textContainer)
+        let usedHeight = layoutManager.usedRect(for: textContainer).height
+        let height = ceil(usedHeight + textView.textContainerInset.height * 2)
+        return CGSize(width: width, height: max(34, height))
+    }
+
     private func configureWrapping(for textView: NSTextView) {
         if let keyHandlingTextView = textView as? KeyHandlingTextView {
             keyHandlingTextView.wrapsText = wrapsText
@@ -4512,8 +4538,22 @@ struct OutlineTextField: NSViewRepresentable {
         textView.isVerticallyResizable = wrapsText
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.heightTracksTextView = !wrapsText
-        textView.textContainer?.maximumNumberOfLines = wrapsText ? 0 : 1
-        textView.textContainer?.lineBreakMode = wrapsText ? .byWordWrapping : .byTruncatingTail
+        if wrapsText, let textContainer = textView.textContainer,
+           textContainer.containerSize.height != .greatestFiniteMagnitude {
+            // Lift the single-line height cap so every wrapped line gets laid out.
+            textContainer.containerSize = NSSize(
+                width: textContainer.containerSize.width,
+                height: .greatestFiniteMagnitude
+            )
+        }
+        let maximumNumberOfLines = wrapsText ? 0 : 1
+        if textView.textContainer?.maximumNumberOfLines != maximumNumberOfLines {
+            textView.textContainer?.maximumNumberOfLines = maximumNumberOfLines
+        }
+        let lineBreakMode: NSLineBreakMode = wrapsText ? .byWordWrapping : .byTruncatingTail
+        if textView.textContainer?.lineBreakMode != lineBreakMode {
+            textView.textContainer?.lineBreakMode = lineBreakMode
+        }
     }
 
     private func applyCompletionStyle(to textView: NSTextView) {
@@ -4571,6 +4611,13 @@ struct OutlineTextField: NSViewRepresentable {
 
         init(_ parent: OutlineTextField) {
             self.parent = parent
+        }
+
+        func markAsEditing() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.parent.editingItemID != self.parent.id else { return }
+                self.parent.editingItemID = self.parent.id
+            }
         }
 
         func textDidBeginEditing(_ notification: Notification) {
@@ -4828,7 +4875,12 @@ struct DropStateMouseUpMonitor: NSViewRepresentable {
 final class KeyHandlingTextView: NSTextView {
     var paneID: UUID?
     var representedItemID: UUID?
-    var wrapsText = false
+    var wrapsText = false {
+        didSet {
+            guard wrapsText != oldValue else { return }
+            invalidateIntrinsicContentSize()
+        }
+    }
     var onMoveUp: (() -> Void)?
     var onMoveDown: (() -> Void)?
     var onCreateRow: ((String) -> Void)?
@@ -4840,6 +4892,21 @@ final class KeyHandlingTextView: NSTextView {
     var onOptionFocus: (() -> Void)?
     var onCommandSelect: (() -> Void)?
     var onBeginEditing: (() -> Void)?
+    var onDidBecomeFirstResponder: (() -> Void)?
+    private var isTrackingMouse = false
+    private var hasPendingFirstResponderNotification = false
+
+    override func becomeFirstResponder() -> Bool {
+        let didBecome = super.becomeFirstResponder()
+        if didBecome {
+            if isTrackingMouse {
+                hasPendingFirstResponderNotification = true
+            } else {
+                onDidBecomeFirstResponder?()
+            }
+        }
+        return didBecome
+    }
 
     override var intrinsicContentSize: NSSize {
         guard wrapsText, let textContainer, let layoutManager else {
@@ -4884,7 +4951,17 @@ final class KeyHandlingTextView: NSTextView {
             return
         }
 
+        // AppKit runs a nested tracking loop inside super.mouseDown. Rebuilding the
+        // SwiftUI row (and its text layout) during that loop crashes NSTextView, so
+        // any focus notification is held back until the click has finished.
+        isTrackingMouse = true
         super.mouseDown(with: event)
+        isTrackingMouse = false
+
+        if hasPendingFirstResponderNotification {
+            hasPendingFirstResponderNotification = false
+            onDidBecomeFirstResponder?()
+        }
     }
 
     override func paste(_ sender: Any?) {
