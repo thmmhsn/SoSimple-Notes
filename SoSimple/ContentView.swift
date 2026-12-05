@@ -2626,10 +2626,11 @@ struct WorkspaceView: View {
     @State private var isAIEditSubmitting = false
     @State private var aiEditErrorMessage: String?
     @State private var pendingAIEdit: PendingAIEdit?
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ZStack {
-            HSplitView {
+            HStack(spacing: 0) {
                 if isPinnedSidebarEnabled {
                     PinnedSidebar(
                         store: store,
@@ -2638,7 +2639,7 @@ struct WorkspaceView: View {
                             mainFocusRequest = id
                         }
                     )
-                    .frame(minWidth: 220, idealWidth: 240, maxWidth: 280)
+                    .frame(width: 240)
                 }
 
                 Group {
@@ -2676,6 +2677,10 @@ struct WorkspaceView: View {
                         )
                     }
                 }
+                .workspacePanel()
+                .padding(.leading, isPinnedSidebarEnabled ? 0 : WorkspacePanelStyle.inset)
+                .padding(.trailing, WorkspacePanelStyle.inset)
+                .padding(.vertical, WorkspacePanelStyle.inset)
 
                 if isTaskSidebarEnabled {
                     TagSidebar(
@@ -2685,9 +2690,13 @@ struct WorkspaceView: View {
                             mainFocusRequest = id
                         }
                     )
-                    .frame(minWidth: 340, idealWidth: 340, maxWidth: 340)
+                    .frame(width: 340)
+                    .workspacePanel()
+                    .padding(.trailing, WorkspacePanelStyle.inset)
+                    .padding(.vertical, WorkspacePanelStyle.inset)
                 }
             }
+            .background(WorkspacePanelStyle.chromeBackground(for: colorScheme))
 
             if isSearchPresented {
                 SpotlightSearchView(
@@ -2795,6 +2804,40 @@ struct WorkspaceView: View {
             SyncStatusIndicator(monitor: store.syncMonitor)
                 .padding(.horizontal, 6)
         }
+    }
+}
+
+enum WorkspacePanelStyle {
+    static let inset: CGFloat = 8
+    static let cornerRadius: CGFloat = 10
+
+    static func chromeBackground(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(red: 0.16, green: 0.16, blue: 0.17)
+            : Color(nsColor: .windowBackgroundColor)
+    }
+}
+
+private struct WorkspacePanelModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: WorkspacePanelStyle.cornerRadius, style: .continuous)
+        content
+            .clipShape(shape)
+            .overlay(
+                shape.strokeBorder(
+                    colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.1),
+                    lineWidth: 1
+                )
+            )
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.08), radius: 3, y: 1)
+    }
+}
+
+extension View {
+    func workspacePanel() -> some View {
+        modifier(WorkspacePanelModifier())
     }
 }
 
@@ -3479,7 +3522,6 @@ struct PinnedSidebar: View {
                 .padding(14)
             }
         }
-        .background(colorScheme == .dark ? Color(red: 0.075, green: 0.075, blue: 0.085) : Color(nsColor: .controlBackgroundColor))
     }
 
     private var items: [TaggedOutlineItem] {
