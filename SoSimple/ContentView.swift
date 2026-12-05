@@ -1977,6 +1977,7 @@ struct ContentView: View {
     @State private var selectionDragCurrent: CGPoint?
     @State private var isShowingDeleteSelectionConfirmation = false
     @State private var pendingDeleteItemIDs = Set<UUID>()
+    @State private var lastSelectionToggleClickID: Int?
     @FocusState private var isFocusedTitleEditing: Bool
     @Environment(\.colorScheme) private var colorScheme
 
@@ -2144,6 +2145,9 @@ struct ContentView: View {
                                 onRowInteraction: {
                                     onAIContextChange(aiContextItemID(preferred: item.id))
                                     clearSelection()
+                                },
+                                onToggleSelection: {
+                                    toggleRowSelection(item.id)
                                 },
                                 onAddChild: {
                                     let childID = store.addChild(to: item.id)
@@ -2320,6 +2324,35 @@ struct ContentView: View {
             onAIContextChange(newID)
             editingItemID = newID
         }
+    }
+
+    /// ⌘-click: adds a row to the multi-row selection, or removes it if it is
+    /// already selected. The row being edited joins the selection first so
+    /// ⌘-clicking a second row selects both.
+    private func toggleRowSelection(_ id: UUID) {
+        // The chevron button and the row's tap gesture can both report the same
+        // click; mouse-down and mouse-up share an event number.
+        if let event = NSApp.currentEvent,
+           [.leftMouseDown, .leftMouseUp].contains(event.type) {
+            let clickID = event.eventNumber
+            if clickID == lastSelectionToggleClickID { return }
+            lastSelectionToggleClickID = clickID
+        }
+
+        if selectedItemIDs.isEmpty, let editingItemID, editingItemID != id,
+           visibleItems.contains(where: { $0.id == editingItemID }) {
+            selectedItemIDs.insert(editingItemID)
+        }
+
+        if selectedItemIDs.contains(id) {
+            selectedItemIDs.remove(id)
+        } else {
+            selectedItemIDs.insert(id)
+        }
+
+        editingItemID = nil
+        isFocusedTitleEditing = false
+        onAIContextChange(aiContextItemID(preferred: id))
     }
 
     private func clearSelection() {
@@ -3698,7 +3731,7 @@ struct TagSidebar: View {
                                 count: section.items.count,
                                 isCollapsed: isCollapsed
                             ) {
-                                if NSEvent.modifierFlags.contains(.command), let projectID = section.projectID {
+                                if NSEvent.modifierFlags.contains(.option), let projectID = section.projectID {
                                     editingItemID = nil
                                     onOpenItem(projectID)
                                 } else {
@@ -3782,7 +3815,7 @@ struct TagSidebar: View {
             onToggleCollapsed: {
                 toggleTodoItemCollapsed(item.id)
             },
-            onCommandOpen: {
+            onOptionOpen: {
                 editingItemID = nil
                 onOpenItem(item.id)
             }
@@ -4062,7 +4095,7 @@ struct ProjectSectionHeader: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(isCollapsed ? "Expand project (⌘-click to open)" : "Collapse project (⌘-click to open)")
+        .help(isCollapsed ? "Expand project (⌥-click to open)" : "Collapse project (⌥-click to open)")
     }
 }
 
@@ -4085,7 +4118,7 @@ struct TaggedTodoRow: View {
     var hasChildren = false
     var isCollapsed = false
     var onToggleCollapsed: (() -> Void)? = nil
-    var onCommandOpen: (() -> Void)? = nil
+    var onOptionOpen: (() -> Void)? = nil
 
     var body: some View {
         let displayProjectTitle = showsProjectTitle ? item.projectTitle.map(titleHidingSidebarMarkers) : nil
@@ -4094,8 +4127,8 @@ struct TaggedTodoRow: View {
             HStack(spacing: 0) {
                 if item.isFromTodoNode && hasChildren {
                     Button {
-                        if NSEvent.modifierFlags.contains(.command) {
-                            (onCommandOpen ?? onOpen)()
+                        if NSEvent.modifierFlags.contains(.option) {
+                            (onOptionOpen ?? onOpen)()
                         } else {
                             onToggleCollapsed?()
                         }
@@ -4108,7 +4141,7 @@ struct TaggedTodoRow: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help(isCollapsed ? "Expand (⌘-click to open)" : "Collapse (⌘-click to open)")
+                    .help(isCollapsed ? "Expand (⌥-click to open)" : "Collapse (⌥-click to open)")
                 } else {
                     Button(action: onOpen) {
                         Image(systemName: "circle.fill")
@@ -4134,7 +4167,7 @@ struct TaggedTodoRow: View {
                     onOutdent: {},
                     onToggleComplete: onToggleComplete,
                     onDeleteIfEmpty: onDeleteIfEmpty,
-                    onCommandFocus: onCommandOpen ?? onOpen,
+                    onOptionFocus: onOptionOpen ?? onOpen,
                     onBeginEditing: {},
                     wrapsText: true,
                     isComplete: isComplete
@@ -4177,6 +4210,7 @@ struct OutlineRow: View {
     let onToggleExpanded: () -> Void
     let onFocus: () -> Void
     let onRowInteraction: () -> Void
+    let onToggleSelection: () -> Void
     let onAddChild: () -> Void
     let onMoveUp: () -> Void
     let onMoveDown: () -> Void
@@ -4196,8 +4230,13 @@ struct OutlineRow: View {
                     .frame(width: CGFloat(item.depth) * 28)
 
                 Button {
+                    let modifiers = NSEvent.modifierFlags
+                    if modifiers.contains(.command) {
+                        onToggleSelection()
+                        return
+                    }
                     onRowInteraction()
-                    if NSEvent.modifierFlags.contains(.command) {
+                    if modifiers.contains(.option) {
                         onFocus()
                     } else if childCount > 0 {
                         onToggleExpanded()
@@ -4228,8 +4267,9 @@ struct OutlineRow: View {
                     onOutdent: onOutdent,
                     onToggleComplete: onToggleComplete,
                     onDeleteIfEmpty: onDeleteIfEmpty,
-                    onCommandFocus: onFocus,
+                    onOptionFocus: onFocus,
                     onBeginEditing: onRowInteraction,
+                    onCommandSelect: onToggleSelection,
                     isComplete: isComplete
                 )
                 .frame(height: 34)
@@ -4294,8 +4334,13 @@ struct OutlineRow: View {
         .contentShape(Rectangle())
         .simultaneousGesture(
             TapGesture().onEnded {
+                let modifiers = NSEvent.modifierFlags
+                if modifiers.contains(.command) {
+                    onToggleSelection()
+                    return
+                }
                 onRowInteraction()
-                if NSEvent.modifierFlags.contains(.command) {
+                if modifiers.contains(.option) {
                     onFocus()
                 }
             }
@@ -4435,8 +4480,9 @@ struct OutlineTextField: NSViewRepresentable {
     let onOutdent: () -> Void
     let onToggleComplete: () -> Void
     let onDeleteIfEmpty: () -> Bool
-    let onCommandFocus: () -> Void
+    let onOptionFocus: () -> Void
     let onBeginEditing: () -> Void
+    var onCommandSelect: (() -> Void)? = nil
     var wrapsText = false
     let isComplete: Bool
 
@@ -4463,7 +4509,8 @@ struct OutlineTextField: NSViewRepresentable {
         textView.onOutdent = onOutdent
         textView.onToggleComplete = onToggleComplete
         textView.onDeleteIfEmpty = onDeleteIfEmpty
-        textView.onCommandFocus = onCommandFocus
+        textView.onOptionFocus = onOptionFocus
+        textView.onCommandSelect = onCommandSelect
         textView.onBeginEditing = onBeginEditing
         applyCompletionStyle(to: textView)
         return textView
@@ -4486,7 +4533,8 @@ struct OutlineTextField: NSViewRepresentable {
         textView.onOutdent = onOutdent
         textView.onToggleComplete = onToggleComplete
         textView.onDeleteIfEmpty = onDeleteIfEmpty
-        textView.onCommandFocus = onCommandFocus
+        textView.onOptionFocus = onOptionFocus
+        textView.onCommandSelect = onCommandSelect
         textView.onBeginEditing = onBeginEditing
         textView.delegate = context.coordinator
         configureWrapping(for: textView)
@@ -4838,7 +4886,8 @@ final class KeyHandlingTextView: NSTextView {
     var onOutdent: (() -> Void)?
     var onToggleComplete: (() -> Void)?
     var onDeleteIfEmpty: (() -> Bool)?
-    var onCommandFocus: (() -> Void)?
+    var onOptionFocus: (() -> Void)?
+    var onCommandSelect: (() -> Void)?
     var onBeginEditing: (() -> Void)?
 
     override var intrinsicContentSize: NSSize {
@@ -4869,10 +4918,18 @@ final class KeyHandlingTextView: NSTextView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        // ⌘-click adds the row to (or removes it from) the multi-row selection
+        // without starting to edit it.
+        if event.modifierFlags.contains(.command), let onCommandSelect {
+            onCommandSelect()
+            return
+        }
+
         onBeginEditing?()
 
-        if event.modifierFlags.contains(.command) {
-            onCommandFocus?()
+        // ⌥-click zooms into the row.
+        if event.modifierFlags.contains(.option) {
+            onOptionFocus?()
             return
         }
 
