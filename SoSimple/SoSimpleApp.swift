@@ -22,6 +22,12 @@ struct SoSimpleApp: App {
             WorkspaceView(store: store)
         }
         .commands {
+            CommandGroup(after: .pasteboard) {
+                Button("Copy Selection") {
+                    NotificationCenter.default.post(name: .copyWorkspaceSelection, object: nil)
+                }
+            }
+
             CommandGroup(after: .newItem) {
                 Button("New Tab") {
                     tabController.openTab(store: store)

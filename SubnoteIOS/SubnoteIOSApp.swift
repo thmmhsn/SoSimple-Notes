@@ -27,7 +27,7 @@ private enum PhoneTab: Hashable {
 struct PhoneWorkspaceView: View {
     @ObservedObject var store: OutlineStore
     @State private var selectedTab: PhoneTab = .notes
-    @State private var focusedItemID: UUID?
+    @State private var notesNavigationPath = [PhoneNotesRoute]()
     @AppStorage("subnote.hideDone.global") private var globalHideDone = false
     @State private var isSearchPresented = false
 
@@ -35,7 +35,7 @@ struct PhoneWorkspaceView: View {
         TabView(selection: $selectedTab) {
             PhoneOutlineView(
                 store: store,
-                focusedItemID: $focusedItemID,
+                navigationPath: $notesNavigationPath,
                 hidesCompletedItems: globalHideDone,
                 globalHideDone: $globalHideDone,
                 isSearchPresented: $isSearchPresented
@@ -64,7 +64,9 @@ struct PhoneWorkspaceView: View {
     }
 
     private func openItem(_ id: UUID) {
-        focusedItemID = id
+        let itemPath = store.navigationPath(to: id)
+        guard !itemPath.isEmpty else { return }
+        notesNavigationPath = itemPath.map(PhoneNotesRoute.note)
         selectedTab = .notes
     }
 }

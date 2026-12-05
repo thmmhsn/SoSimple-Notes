@@ -2,6 +2,8 @@ import SwiftUI
 import UIKit
 
 private struct ContainedPhoneListRow: ViewModifier {
+    let isSelected: Bool
+
     func body(content: Content) -> some View {
         content
             .padding(.horizontal, 18)
@@ -9,7 +11,7 @@ private struct ContainedPhoneListRow: ViewModifier {
             .frame(minHeight: 58)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color(white: 0.10))
+                    .fill(isSelected ? Color.accentColor.opacity(0.18) : Color(white: 0.10))
             )
             .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
             .listRowSeparator(.hidden)
@@ -18,16 +20,29 @@ private struct ContainedPhoneListRow: ViewModifier {
 }
 
 private extension View {
-    func containedListRow() -> some View {
-        modifier(ContainedPhoneListRow())
+    func containedListRow(isSelected: Bool = false) -> some View {
+        modifier(ContainedPhoneListRow(isSelected: isSelected))
+    }
+}
+
+enum PhoneNotesRoute: Hashable {
+    case note(UUID)
+
+    var noteID: UUID {
+        switch self {
+        case .note(let id):
+            id
+        }
     }
 }
 
 private struct ReturnSubmittingTextView: UIViewRepresentable {
     @Binding var text: String
     let isFocused: Bool
+    var isEditable = true
     let isComplete: Bool
     let onFocus: () -> Void
+    let onBlur: () -> Void
     let onSubmit: () -> Void
 
     func makeUIView(context: Context) -> UITextView {
@@ -48,17 +63,27 @@ private struct ReturnSubmittingTextView: UIViewRepresentable {
         context.coordinator.parent = self
 
         if textView.text != text {
+            let selection = textView.selectedRange
             textView.text = text
+            textView.selectedRange = NSRange(
+                location: min(selection.location, (text as NSString).length),
+                length: 0
+            )
         }
+        textView.isEditable = isEditable
         textView.textColor = isComplete ? .secondaryLabel : .label
 
-        if isFocused, !textView.isFirstResponder {
+        if isFocused, isEditable, !textView.isFirstResponder {
+            let coordinator = context.coordinator
             DispatchQueue.main.async {
-                textView.becomeFirstResponder()
+                guard coordinator.parent.isFocused,
+                      coordinator.parent.isEditable,
+                      textView.window != nil else { return }
+                _ = textView.becomeFirstResponder()
             }
-        } else if !isFocused, textView.isFirstResponder {
+        } else if (!isFocused || !isEditable), textView.isFirstResponder {
             DispatchQueue.main.async {
-                textView.resignFirstResponder()
+                _ = textView.resignFirstResponder()
             }
         }
     }
@@ -78,11 +103,16 @@ private struct ReturnSubmittingTextView: UIViewRepresentable {
             parent.onFocus()
         }
 
+        func textViewDidEndEditing(_ textView: UITextView) {
+            parent.onBlur()
+        }
+
         func textViewDidChange(_ textView: UITextView) {
             parent.text = textView.text
         }
 
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+            guard parent.isEditable else { return false }
             guard text.contains("\n") else { return true }
             parent.onSubmit()
             return false
@@ -92,7 +122,7 @@ private struct ReturnSubmittingTextView: UIViewRepresentable {
 
 struct PhoneOutlineView: View {
     @ObservedObject var store: OutlineStore
-    @Binding var focusedItemID: UUID?
+    @Binding var navigationPath: [PhoneNotesRoute]
     let hidesCompletedItems: Bool
     @Binding var globalHideDone: Bool
     @Binding var isSearchPresented: Bool
@@ -100,111 +130,158 @@ struct PhoneOutlineView: View {
     @State private var selectedItemIDs = Set<UUID>()
     @State private var isSelecting = false
     @State private var pendingMoveID: UUID?
-    @FocusState private var editingItemID: UUID?
+    @State private var pendingNavigationEditingItemID: UUID?
+    @State private var editingItemID: UUID?
+    @FocusState private var focusedTitleItemID: UUID?
 
-    private var visibleItems: [VisibleOutlineItem] {
-        store.visibleItems(
+    var body: some View {
+        NavigationStack(path: $navigationPath) {
+            outlineScreen(focusedItemID: nil)
+                .navigationDestination(for: PhoneNotesRoute.self) { route in
+                    if store.containsItem(route.noteID) {
+                        outlineScreen(focusedItemID: route.noteID)
+                    } else {
+                        ContentUnavailableView(
+                            "Note Not Found",
+                            systemImage: "doc.questionmark",
+                            description: Text("This note may have been moved or deleted.")
+                        )
+                    }
+                }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if isSelecting {
+                selectionBar
+            }
+        }
+        .sheet(isPresented: Binding(get: {
+            pendingMoveID != nil
+        }, set: { isPresented in
+            if !isPresented {
+                pendingMoveID = nil
+            }
+        })) {
+            if let pendingMoveID {
+                MoveNoteSheet(store: store, movingID: pendingMoveID) {
+                    self.pendingMoveID = nil
+                }
+            }
+        }
+        .onChange(of: store.items) { _, _ in
+            reconcileUIState()
+        }
+        .onChange(of: focusedTitleItemID) { oldValue, newValue in
+            if let oldValue {
+                store.endTitleEditing(oldValue)
+            }
+            if let newValue {
+                store.beginTitleEditing(newValue)
+            }
+        }
+        .onChange(of: navigationPath) { _, _ in
+            editingItemID = pendingNavigationEditingItemID
+            pendingNavigationEditingItemID = nil
+            focusedTitleItemID = nil
+            selectedItemIDs = []
+            isSelecting = false
+        }
+    }
+
+    private func outlineScreen(focusedItemID: UUID?) -> some View {
+        let visibleItems = store.visibleItems(
             focusedItemID: focusedItemID,
             hidesCompletedItems: hidesCompletedItems
         )
-    }
+        let pinnedItems: [TaggedOutlineItem] = {
+            guard focusedItemID == nil else { return [] }
+            let items = store.pinnedItems()
+            guard hidesCompletedItems else { return items }
+            return items.filter { !store.isComplete($0.id) }
+        }()
 
-    private var pinnedItems: [TaggedOutlineItem] {
-        guard focusedItemID == nil else { return [] }
-        let items = store.pinnedItems()
-        guard hidesCompletedItems else { return items }
-        return items.filter { !store.isComplete($0.id) }
-    }
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if let focused = store.focusedItem(focusedItemID: focusedItemID) {
-                    Section {
-                        focusedTitleRow(focused)
-                    }
-                }
-
-                if !pinnedItems.isEmpty {
-                    Section {
-                        ForEach(pinnedItems) { item in
-                            pinnedRow(item)
-                        }
-                    } header: {
-                        Text("Pinned")
-                    }
-                }
-
+        return List {
+            if let focused = store.focusedItem(focusedItemID: focusedItemID) {
                 Section {
-                    ForEach(visibleItems) { item in
-                        outlineRow(item)
+                    focusedTitleRow(focused)
+                }
+            }
+
+            if !pinnedItems.isEmpty {
+                Section {
+                    ForEach(pinnedItems) { item in
+                        pinnedRow(item)
                     }
                 } header: {
-                    if focusedItemID == nil {
-                        Text("All Notes")
-                    }
+                    Text("Pinned")
                 }
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .background(Color.black)
-            .navigationTitle(navigationTitle)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarLeading) {
-                    outlineMenu
-                    Button {
-                        undoLastChange()
-                    } label: {
-                        Image(systemName: "arrow.uturn.backward")
-                    }
-                    .disabled(!store.canUndo)
-                    .accessibilityLabel("Undo")
 
-                    Button {
-                        redoLastChange()
-                    } label: {
-                        Image(systemName: "arrow.uturn.forward")
-                    }
-                    .disabled(!store.canRedo)
-                    .accessibilityLabel("Redo")
+            Section {
+                ForEach(visibleItems) { item in
+                    outlineRow(item, focusedItemID: focusedItemID)
                 }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        isSearchPresented = true
-                    } label: {
-                        Image(systemName: "magnifyingglass")
-                    }
+            } header: {
+                if focusedItemID == nil {
+                    Text("All Notes")
+                }
+            }
 
-                    Button {
-                        addItemForCurrentView()
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                }
+            Section {
+                addNoteRow(focusedItemID: focusedItemID)
             }
-            .safeAreaInset(edge: .bottom) {
-                if isSelecting {
-                    selectionBar
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(Color.black)
+        .navigationTitle(navigationTitle(focusedItemID: focusedItemID))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarLeading) {
+                outlineMenu(focusedItemID: focusedItemID)
+                Button {
+                    undoLastChange()
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
                 }
+                .disabled(!store.canUndo)
+                .accessibilityLabel("Undo")
+
+                Button {
+                    redoLastChange()
+                } label: {
+                    Image(systemName: "arrow.uturn.forward")
+                }
+                .disabled(!store.canRedo)
+                .accessibilityLabel("Redo")
             }
-            .sheet(isPresented: Binding(get: {
-                pendingMoveID != nil
-            }, set: { isPresented in
-                if !isPresented {
-                    pendingMoveID = nil
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    isSearchPresented = true
+                } label: {
+                    Image(systemName: "magnifyingglass")
                 }
-            })) {
-                if let pendingMoveID {
-                    MoveNoteSheet(store: store, movingID: pendingMoveID) {
-                        self.pendingMoveID = nil
-                    }
-                }
+                .accessibilityLabel("Search notes")
             }
         }
     }
 
-    private var navigationTitle: String {
+    private func addNoteRow(focusedItemID: UUID?) -> some View {
+        Button {
+            addItemForCurrentView(focusedItemID: focusedItemID)
+        } label: {
+            Label(
+                focusedItemID == nil ? "Add Note" : "Add Subnote",
+                systemImage: "plus.circle.fill"
+            )
+            .font(.body.weight(.semibold))
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        }
+        .buttonStyle(.plain)
+        .disabled(isSelecting)
+        .containedListRow()
+    }
+
+    private func navigationTitle(focusedItemID: UUID?) -> String {
         if let focused = store.focusedItem(focusedItemID: focusedItemID) {
             let title = taskSidebarDisplayTitle(focused.title)
             return title.isEmpty ? "Untitled" : title
@@ -212,20 +289,12 @@ struct PhoneOutlineView: View {
         return "Home"
     }
 
-    private var outlineMenu: some View {
+    private func outlineMenu(focusedItemID: UUID?) -> some View {
         Menu {
-            if focusedItemID != nil {
-                Button {
-                    focusedItemID = nil
-                    editingItemID = nil
-                    selectedItemIDs = []
-                } label: {
-                    Label("All Notes", systemImage: "house")
-                }
-            }
-
             Button {
                 isSelecting.toggle()
+                editingItemID = nil
+                focusedTitleItemID = nil
                 selectedItemIDs = []
             } label: {
                 Label(isSelecting ? "Done Selecting" : "Select Notes", systemImage: "checkmark.circle")
@@ -256,12 +325,14 @@ struct PhoneOutlineView: View {
     private func undoLastChange() {
         store.undo()
         editingItemID = nil
+        focusedTitleItemID = nil
         selectedItemIDs = []
     }
 
     private func redoLastChange() {
         store.redo()
         editingItemID = nil
+        focusedTitleItemID = nil
         selectedItemIDs = []
     }
 
@@ -286,6 +357,8 @@ struct PhoneOutlineView: View {
                 store.removeItems(with: selectedItemIDs)
                 selectedItemIDs = []
                 isSelecting = false
+                editingItemID = nil
+                focusedTitleItemID = nil
             } label: {
                 Label("Delete", systemImage: "trash")
             }
@@ -298,27 +371,6 @@ struct PhoneOutlineView: View {
 
     private func focusedTitleRow(_ focused: OutlineItem) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !store.breadcrumbs(focusedItemID: focusedItemID).isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        Button("Home") {
-                            focusedItemID = nil
-                        }
-                        .font(.caption.weight(.semibold))
-
-                        ForEach(store.breadcrumbs(focusedItemID: focusedItemID)) { item in
-                            Image(systemName: "chevron.right")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Button(taskSidebarDisplayTitle(item.title)) {
-                                focusedItemID = item.id
-                            }
-                            .font(.caption.weight(.semibold))
-                        }
-                    }
-                }
-            }
-
             TextField(
                 "Title",
                 text: Binding(
@@ -329,10 +381,10 @@ struct PhoneOutlineView: View {
             )
             .font(.title3.weight(.semibold))
             .textFieldStyle(.plain)
-            .focused($editingItemID, equals: focused.id)
+            .focused($focusedTitleItemID, equals: focused.id)
             .submitLabel(.next)
             .onSubmit {
-                addItemForCurrentView()
+                addItemForCurrentView(focusedItemID: focused.id)
             }
         }
         .padding(.vertical, 4)
@@ -340,39 +392,31 @@ struct PhoneOutlineView: View {
     }
 
     private func pinnedRow(_ item: TaggedOutlineItem) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(taskSidebarDisplayTitle(store.title(for: item.id)))
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(store.isComplete(item.id) ? .secondary : .primary)
-                    .strikethrough(store.isComplete(item.id))
+        NavigationLink(value: PhoneNotesRoute.note(item.id)) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(taskSidebarDisplayTitle(store.title(for: item.id)))
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(store.isComplete(item.id) ? .secondary : .primary)
+                        .strikethrough(store.isComplete(item.id))
 
-                if !item.path.isEmpty {
-                    Text(item.path.map(titleHidingSidebarMarkers).joined(separator: " / "))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if !item.path.isEmpty {
+                        Text(item.path.map(titleHidingSidebarMarkers).joined(separator: " / "))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-            }
 
-            Spacer(minLength: 12)
-
-            Button {
-                focusedItemID = item.id
-                editingItemID = nil
-                selectedItemIDs = []
-            } label: {
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 32, height: 32)
+                Spacer(minLength: 12)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Open note")
         }
+        .buttonStyle(.plain)
+        .contentShape(Rectangle())
+        .accessibilityLabel("Open pinned note")
         .containedListRow()
     }
 
-    private func outlineRow(_ item: VisibleOutlineItem) -> some View {
+    private func outlineRow(_ item: VisibleOutlineItem, focusedItemID: UUID?) -> some View {
         let title = Binding(
             get: { store.title(for: item.id) },
             set: { store.setTitle($0, for: item.id) }
@@ -386,124 +430,149 @@ struct PhoneOutlineView: View {
                 } label: {
                     Image(systemName: selectedItemIDs.contains(item.id) ? "checkmark.circle.fill" : "circle")
                         .foregroundColor(selectedItemIDs.contains(item.id) ? .accentColor : .secondary)
+                        .frame(width: 44, height: 44)
                 }
                 .buttonStyle(.plain)
-                .padding(.top, 8)
-            }
+                .accessibilityLabel(selectedItemIDs.contains(item.id) ? "Deselect note" : "Select note")
 
-            ReturnSubmittingTextView(
-                text: title,
-                isFocused: editingItemID == item.id,
-                isComplete: isComplete,
-                onFocus: {
-                    editingItemID = item.id
-                },
-                onSubmit: {
-                    submitOutlineRow(item.id)
+                Button {
+                    toggleSelection(item.id)
+                } label: {
+                    Text(title.wrappedValue.isEmpty ? "Untitled" : title.wrappedValue)
+                        .foregroundStyle(isComplete ? .secondary : .primary)
+                        .strikethrough(isComplete)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 }
-            )
-            .frame(minHeight: 34)
-            .strikethrough(isComplete)
+                .buttonStyle(.plain)
+            } else {
+                ReturnSubmittingTextView(
+                    text: title,
+                    isFocused: editingItemID == item.id,
+                    isComplete: isComplete,
+                    onFocus: {
+                        editingItemID = item.id
+                        focusedTitleItemID = nil
+                        store.beginTitleEditing(item.id)
+                    },
+                    onBlur: {
+                        store.endTitleEditing(item.id)
+                    },
+                    onSubmit: {
+                        submitOutlineRow(item.id)
+                    }
+                )
+                .frame(minHeight: 44)
+                .strikethrough(isComplete)
 
-            Button {
-                focusedItemID = item.id
-                editingItemID = nil
-                selectedItemIDs = []
-            } label: {
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 32, height: 32)
+                NavigationLink(value: PhoneNotesRoute.note(item.id)) {
+                    Color.clear
+                        .frame(width: 1, height: 44)
+                        .accessibilityHidden(true)
+                }
+                .frame(minWidth: 44, minHeight: 44)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open note")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Open note")
         }
         .contentShape(Rectangle())
-        .onTapGesture {
-            editingItemID = item.id
-        }
-        .containedListRow()
+        .containedListRow(isSelected: isSelecting && selectedItemIDs.contains(item.id))
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
-            Button {
-                store.toggleComplete(item.id)
-            } label: {
-                Label(isComplete ? "Mark Open" : "Complete", systemImage: isComplete ? "circle" : "checkmark.circle")
-            }
-            .tint(.green)
-
-            Button {
-                let childID = store.addChild(to: item.id)
-                focusedItemID = item.id
-                editingItemID = childID
-            } label: {
-                Label("Child", systemImage: "plus.square.on.square")
-            }
-            .tint(.blue)
-
-            Button {
-                if let previousID = previousVisibleItem(before: item.id) {
-                    store.indent(item.id, under: previousID)
-                    focusedItemID = previousID
-                    editingItemID = item.id
+            if !isSelecting {
+                Button {
+                    store.toggleComplete(item.id)
+                } label: {
+                    Label(isComplete ? "Mark Open" : "Complete", systemImage: isComplete ? "circle" : "checkmark.circle")
                 }
-            } label: {
-                Label("Indent", systemImage: "increase.indent")
+                .tint(.green)
+
+                Button {
+                    let childID = store.addChild(to: item.id)
+                    navigate(to: item.id, editingItemID: childID)
+                    focusedTitleItemID = nil
+                } label: {
+                    Label("Child", systemImage: "plus.square.on.square")
+                }
+                .tint(.blue)
+
+                Button {
+                    if let previousID = previousVisibleItem(before: item.id, focusedItemID: focusedItemID) {
+                        store.indent(item.id, under: previousID)
+                        navigate(to: previousID, editingItemID: item.id)
+                        focusedTitleItemID = nil
+                    }
+                } label: {
+                    Label("Indent", systemImage: "increase.indent")
+                }
+                .tint(.indigo)
+                .disabled(previousVisibleItem(before: item.id, focusedItemID: focusedItemID) == nil)
             }
-            .tint(.indigo)
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(role: .destructive) {
-                _ = store.removeItem(with: item.id)
-            } label: {
-                Label("Delete", systemImage: "trash")
-            }
+            if !isSelecting {
+                Button(role: .destructive) {
+                    _ = store.removeItem(with: item.id)
+                    if editingItemID == item.id {
+                        editingItemID = nil
+                    }
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
 
-            Button {
-                pendingMoveID = item.id
-            } label: {
-                Label("Move", systemImage: "arrow.up.arrow.down")
-            }
-            .tint(.orange)
+                Button {
+                    pendingMoveID = item.id
+                } label: {
+                    Label("Move", systemImage: "arrow.up.arrow.down")
+                }
+                .tint(.orange)
 
-            Button {
-                copyItems([item.id])
-            } label: {
-                Label("Copy", systemImage: "doc.on.doc")
+                Button {
+                    copyItems([item.id])
+                } label: {
+                    Label("Copy", systemImage: "doc.on.doc")
+                }
+                .tint(.gray)
             }
-            .tint(.gray)
         }
         .contextMenu {
-            Button("Focus") {
-                focusedItemID = item.id
-            }
-            Button("Add Child") {
-                let childID = store.addChild(to: item.id)
-                focusedItemID = item.id
-                editingItemID = childID
-            }
-            Button("Outdent") {
-                store.outdent(item.id)
-                editingItemID = item.id
-            }
-            Button("Move") {
-                pendingMoveID = item.id
-            }
-            Button("Copy With Subnotes") {
-                copyItems([item.id])
-            }
-            Button("Paste Outline After") {
-                pasteOutline(at: item.id)
-            }
-            Button("Toggle Done") {
-                store.toggleComplete(item.id)
-            }
-            Button("Delete", role: .destructive) {
-                _ = store.removeItem(with: item.id)
+            if !isSelecting {
+                Button("Focus") {
+                    navigate(to: item.id)
+                    focusedTitleItemID = nil
+                    editingItemID = nil
+                }
+                Button("Add Child") {
+                    let childID = store.addChild(to: item.id)
+                    navigate(to: item.id, editingItemID: childID)
+                    focusedTitleItemID = nil
+                }
+                Button("Outdent") {
+                    store.outdent(item.id)
+                    editingItemID = item.id
+                }
+                Button("Move") {
+                    pendingMoveID = item.id
+                }
+                Button("Copy With Subnotes") {
+                    copyItems([item.id])
+                }
+                Button("Paste Outline After") {
+                    pasteOutline(at: item.id)
+                }
+                Button("Toggle Done") {
+                    store.toggleComplete(item.id)
+                }
+                Button("Delete", role: .destructive) {
+                    _ = store.removeItem(with: item.id)
+                    if editingItemID == item.id {
+                        editingItemID = nil
+                    }
+                }
             }
         }
     }
 
-    private func addItemForCurrentView() {
+    private func addItemForCurrentView(focusedItemID: UUID?) {
+        focusedTitleItemID = nil
         if let focusedItemID {
             let newID = store.addChild(to: focusedItemID)
             editingItemID = newID
@@ -511,6 +580,16 @@ struct PhoneOutlineView: View {
             let newID = store.addRoot()
             editingItemID = newID
         }
+    }
+
+    private func navigate(to id: UUID, editingItemID: UUID? = nil) {
+        let route = PhoneNotesRoute.note(id)
+        if navigationPath.last == route {
+            self.editingItemID = editingItemID
+            return
+        }
+        pendingNavigationEditingItemID = editingItemID
+        navigationPath.append(route)
     }
 
     private func createRow(afterOrInside id: UUID) {
@@ -527,6 +606,8 @@ struct PhoneOutlineView: View {
     }
 
     private func toggleSelection(_ id: UUID) {
+        editingItemID = nil
+        focusedTitleItemID = nil
         if selectedItemIDs.contains(id) {
             selectedItemIDs.remove(id)
         } else {
@@ -553,16 +634,38 @@ struct PhoneOutlineView: View {
         }
     }
 
-    private func nextVisibleItem(after id: UUID) -> UUID? {
-        let ids = visibleItems.map(\.id)
-        guard let index = ids.firstIndex(of: id), index < ids.index(before: ids.endIndex) else {
-            return nil
+    private func reconcileUIState() {
+        while let route = navigationPath.last, !store.containsItem(route.noteID) {
+            navigationPath.removeLast()
         }
-        return ids[ids.index(after: index)]
+        if let editingItemID, !store.containsItem(editingItemID) {
+            self.editingItemID = nil
+        }
+        if let pendingMoveID, !store.containsItem(pendingMoveID) {
+            self.pendingMoveID = nil
+        }
+        if let pendingNavigationEditingItemID,
+           !store.containsItem(pendingNavigationEditingItemID) {
+            self.pendingNavigationEditingItemID = nil
+        }
+
+        let focusedItemID = navigationPath.last?.noteID
+        let visibleIDs = Set(
+            store.visibleItems(
+                focusedItemID: focusedItemID,
+                hidesCompletedItems: hidesCompletedItems
+            )
+            .map(\.id)
+        )
+        selectedItemIDs.formIntersection(visibleIDs)
     }
 
-    private func previousVisibleItem(before id: UUID) -> UUID? {
-        let ids = visibleItems.map(\.id)
+    private func previousVisibleItem(before id: UUID, focusedItemID: UUID?) -> UUID? {
+        let ids = store.visibleItems(
+            focusedItemID: focusedItemID,
+            hidesCompletedItems: hidesCompletedItems
+        )
+        .map(\.id)
         guard let index = ids.firstIndex(of: id), index > ids.startIndex else {
             return nil
         }
@@ -583,7 +686,7 @@ struct PhoneTasksView: View {
     @State private var selectedTag = "i"
     @AppStorage("subnote.hideDone.tasks") private var hidesCompletedItems = false
     @State private var selectedProjectFilter = ProjectFilter.all
-    @FocusState private var editingItemID: UUID?
+    @State private var editingItemID: UUID?
 
     private var items: [TaggedOutlineItem] {
         store.taskItems(filteredBy: selectedTag).filter { item in
@@ -614,9 +717,20 @@ struct PhoneTasksView: View {
                 }
 
                 Section {
-                    ForEach(items) { item in
-                        taskRow(item)
+                    if items.isEmpty {
+                        ContentUnavailableView(
+                            selectedTag == "l" ? "Nothing for Later" : "Inbox Clear",
+                            systemImage: selectedTag == "l" ? "clock" : "tray",
+                            description: Text("Tap + to add a task.")
+                        )
+                        .listRowBackground(Color.clear)
+                    } else {
+                        ForEach(items) { item in
+                            taskRow(item)
+                        }
                     }
+
+                    addTaskRow
                 }
             }
             .listStyle(.plain)
@@ -658,12 +772,32 @@ struct PhoneTasksView: View {
                     } label: {
                         Image(systemName: "line.3.horizontal.decrease.circle")
                     }
+                    .accessibilityLabel("Filter tasks")
                 }
             }
             .onChange(of: selectedTag) { _, _ in
                 selectedProjectFilter = .all
+                editingItemID = nil
+            }
+            .onChange(of: store.items) { _, _ in
+                reconcileTaskUIState()
             }
         }
+    }
+
+    private var addTaskRow: some View {
+        Button {
+            addTask()
+        } label: {
+            Label(
+                selectedTag == "l" ? "Add Later Task" : "Add Inbox Task",
+                systemImage: "plus.circle.fill"
+            )
+            .font(.body.weight(.semibold))
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        }
+        .buttonStyle(.plain)
+        .containedListRow()
     }
 
     private func taskRow(_ item: TaggedOutlineItem) -> some View {
@@ -683,12 +817,16 @@ struct PhoneTasksView: View {
                     isComplete: isComplete,
                     onFocus: {
                         editingItemID = item.id
+                        store.beginTitleEditing(item.id)
+                    },
+                    onBlur: {
+                        store.endTitleEditing(item.id)
                     },
                     onSubmit: {
                         submitTaskRow(item)
                     }
                 )
-                .frame(minHeight: 34)
+                .frame(minHeight: 44)
                 .strikethrough(isComplete)
 
                 if let project = item.projectTitle {
@@ -699,12 +837,13 @@ struct PhoneTasksView: View {
             }
 
             Button {
+                editingItemID = nil
                 onOpenItem(item.parentID ?? item.id)
             } label: {
                 Image(systemName: "chevron.right")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 44, height: 44)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Open note")
@@ -725,6 +864,9 @@ struct PhoneTasksView: View {
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
                 _ = store.removeItem(with: item.id)
+                if editingItemID == item.id {
+                    editingItemID = nil
+                }
             } label: {
                 Label("Delete", systemImage: "trash")
             }
@@ -738,6 +880,7 @@ struct PhoneTasksView: View {
         }
         .contextMenu {
             Button("Open Parent") {
+                editingItemID = nil
                 onOpenItem(item.parentID ?? item.id)
             }
             Button("Move to \(moveTitle)") {
@@ -750,6 +893,23 @@ struct PhoneTasksView: View {
                 let items = store.copyableItems(for: [item.id])
                 UIPasteboard.general.string = outlinePlainText(from: items)
             }
+        }
+    }
+
+    private func addTask() {
+        guard let bucketID = store.taskBucketID(filteredBy: selectedTag) else { return }
+        selectedProjectFilter = .all
+        editingItemID = store.addChild(to: bucketID)
+    }
+
+    private func reconcileTaskUIState() {
+        if let editingItemID, !store.containsItem(editingItemID) {
+            self.editingItemID = nil
+        }
+
+        if case .project(let selectedProject) = selectedProjectFilter,
+           !store.projectOptions(filteredBy: selectedTag).contains(selectedProject) {
+            selectedProjectFilter = .all
         }
     }
 
@@ -838,21 +998,30 @@ struct PhoneSearchView: View {
 
     var body: some View {
         NavigationStack {
-            List(results) { result in
-                Button {
-                    onOpenItem(result.id)
-                    dismiss()
-                } label: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(result.title)
-                            .font(.body.weight(.semibold))
-                            .strikethrough(result.isComplete)
-                            .foregroundStyle(result.isComplete ? .secondary : .primary)
-                        if !result.path.isEmpty {
-                            Text(result.path.joined(separator: " / "))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+            List {
+                if results.isEmpty {
+                    ContentUnavailableView.search(text: query)
+                        .listRowBackground(Color.clear)
+                } else {
+                    ForEach(results) { result in
+                        Button {
+                            onOpenItem(result.id)
+                            dismiss()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(result.title)
+                                    .font(.body.weight(.semibold))
+                                    .strikethrough(result.isComplete)
+                                    .foregroundStyle(result.isComplete ? .secondary : .primary)
+                                if !result.path.isEmpty {
+                                    Text(result.path.joined(separator: " / "))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
                         }
+                        .buttonStyle(.plain)
+                        .contentShape(Rectangle())
                     }
                 }
             }
@@ -881,7 +1050,7 @@ struct MoveNoteSheet: View {
 
     private var results: [OutlineSearchResult] {
         store.searchResults(matching: query)
-            .filter { $0.id != movingID }
+            .filter { store.canMove(movingID, relativeTo: $0.id) }
     }
 
     var body: some View {
@@ -897,22 +1066,29 @@ struct MoveNoteSheet: View {
                 }
 
                 Section {
-                    ForEach(results) { result in
-                        Button {
-                            if store.move(movingID, to: placement, relativeTo: result.id) {
-                                onDone()
-                                dismiss()
-                            }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(result.title)
-                                    .font(.body.weight(.semibold))
-                                if !result.path.isEmpty {
-                                    Text(result.path.joined(separator: " / "))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                    if results.isEmpty {
+                        ContentUnavailableView.search(text: query)
+                            .listRowBackground(Color.clear)
+                    } else {
+                        ForEach(results) { result in
+                            Button {
+                                if store.move(movingID, to: placement, relativeTo: result.id) {
+                                    onDone()
+                                    dismiss()
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(result.title)
+                                        .font(.body.weight(.semibold))
+                                    if !result.path.isEmpty {
+                                        Text(result.path.joined(separator: " / "))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                             }
+                            .buttonStyle(.plain)
+                            .contentShape(Rectangle())
                         }
                     }
                 }

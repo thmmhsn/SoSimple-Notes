@@ -63,7 +63,6 @@ func outlineItemsFromPlainText(_ text: String) -> [OutlineItem] {
     let normalizedText = text
         .replacingOccurrences(of: "\r\n", with: "\n")
         .replacingOccurrences(of: "\r", with: "\n")
-    guard normalizedText.contains("\n") else { return [] }
 
     let rows = normalizedText
         .components(separatedBy: "\n")
@@ -257,6 +256,9 @@ final class OutlineStore: ObservableObject {
     private var pendingSaveTask: Task<Void, Never>?
     private var undoStack: [[OutlineItem]] = []
     private var redoStack: [[OutlineItem]] = []
+    private var activeTitleEditID: UUID?
+    private var activeTitleEditSnapshot: [OutlineItem]?
+    private var hasRecordedActiveTitleEdit = false
     private var isLoadingItems = false
     private var isApplyingIncrementalMutation = false
     private var shouldInvalidateDerivedCachesAfterIncrementalMutation = false
@@ -268,10 +270,13 @@ final class OutlineStore: ObservableObject {
         isUsingICloud = location.isUsingICloud
         isLoadingItems = true
         load()
-        ensureTaskBuckets()
+        let repairedTaskBuckets = ensureTaskBuckets()
         rebuildIndexes()
         invalidateDerivedCaches()
         isLoadingItems = false
+        if repairedTaskBuckets {
+            scheduleSave()
+        }
     }
 
     deinit {
@@ -290,16 +295,21 @@ final class OutlineStore: ObservableObject {
 
     func breadcrumbs(focusedItemID: UUID?) -> [OutlineItem] {
         guard let focusedItemID else { return [] }
-        var ids = [UUID]()
-        var currentID: UUID? = focusedItemID
-        while let id = currentID {
-            ids.append(id)
-            currentID = parentByID[id]
-        }
-        return ids.reversed().compactMap { id in
+        return navigationPath(to: focusedItemID).compactMap { id in
             guard let summary = itemSummaries[id] else { return nil }
             return OutlineItem(id: id, title: summary.title, isComplete: summary.isComplete)
         }
+    }
+
+    func navigationPath(to id: UUID) -> [UUID] {
+        guard itemSummaries[id] != nil else { return [] }
+        var ids = [UUID]()
+        var currentID: UUID? = id
+        while let resolvedID = currentID {
+            ids.append(resolvedID)
+            currentID = parentByID[resolvedID]
+        }
+        return Array(ids.reversed())
     }
 
     func focusedItem(focusedItemID: UUID?) -> OutlineItem? {
@@ -317,6 +327,17 @@ final class OutlineStore: ObservableObject {
 
     func title(for id: UUID) -> String {
         itemSummaries[id]?.title ?? ""
+    }
+
+    func containsItem(_ id: UUID) -> Bool {
+        itemSummaries[id] != nil
+    }
+
+    func canMove(_ id: UUID, relativeTo targetID: UUID) -> Bool {
+        id != targetID
+            && itemSummaries[id] != nil
+            && itemSummaries[targetID] != nil
+            && !isAncestor(id, of: targetID)
     }
 
     func allTags() -> [String] {
@@ -418,6 +439,7 @@ final class OutlineStore: ObservableObject {
 
     func setTitle(_ title: String, for id: UUID) {
         guard var summary = itemSummaries[id], summary.title != title else { return }
+        recordActiveTitleEditIfNeeded(for: id)
         let oldSignature = sidebarCacheSignature(for: summary.title)
         let newSignature = sidebarCacheSignature(for: title)
 
@@ -437,6 +459,20 @@ final class OutlineStore: ObservableObject {
         )
         itemSummaries[id] = summary
         searchResultsCache = nil
+    }
+
+    func beginTitleEditing(_ id: UUID) {
+        guard itemSummaries[id] != nil else { return }
+        guard activeTitleEditID != id else { return }
+        clearActiveTitleEditingSession()
+        activeTitleEditID = id
+        activeTitleEditSnapshot = items
+        hasRecordedActiveTitleEdit = false
+    }
+
+    func endTitleEditing(_ id: UUID) {
+        guard activeTitleEditID == id else { return }
+        clearActiveTitleEditingSession()
     }
 
     func addTag(_ rawTag: String, to id: UUID) {
@@ -531,11 +567,15 @@ final class OutlineStore: ObservableObject {
     }
 
     func indent(_ id: UUID, under parentID: UUID) {
-        guard itemSummaries[id] != nil, itemSummaries[parentID] != nil else { return }
+        guard canMove(id, relativeTo: parentID) else { return }
         recordUndoSnapshot()
         guard let item = remove(id, from: &items) else { return }
-        update(parentID) { parent in
+        let inserted = update(parentID) { parent in
+            parent.isExpanded = true
             parent.children.append(item)
+        }
+        if !inserted {
+            items.append(item)
         }
     }
 
@@ -546,9 +586,7 @@ final class OutlineStore: ObservableObject {
     }
 
     func move(_ id: UUID, to placement: OutlineDropPlacement, relativeTo targetID: UUID) -> Bool {
-        guard id != targetID else { return false }
-        guard !isAncestor(id, of: targetID) else { return false }
-        guard itemSummaries[id] != nil, itemSummaries[targetID] != nil else { return false }
+        guard canMove(id, relativeTo: targetID) else { return false }
         recordUndoSnapshot()
         guard let movedItem = remove(id, from: &items) else { return false }
 
@@ -622,10 +660,14 @@ final class OutlineStore: ObservableObject {
     func loadExternalChanges() {
         isLoadingItems = true
         load()
+        let repairedTaskBuckets = ensureTaskBuckets()
         rebuildIndexes()
         invalidateDerivedCaches()
         clearHistory()
         isLoadingItems = false
+        if repairedTaskBuckets {
+            scheduleSave()
+        }
     }
 
     func flushSave() {
@@ -636,6 +678,7 @@ final class OutlineStore: ObservableObject {
 
     func undo() {
         guard let snapshot = undoStack.popLast() else { return }
+        clearActiveTitleEditingSession()
         redoStack.append(items)
         items = snapshot
         trimRedoStackIfNeeded()
@@ -644,6 +687,7 @@ final class OutlineStore: ObservableObject {
 
     func redo() {
         guard let snapshot = redoStack.popLast() else { return }
+        clearActiveTitleEditingSession()
         undoStack.append(items)
         items = snapshot
         trimUndoStackIfNeeded()
@@ -652,6 +696,7 @@ final class OutlineStore: ObservableObject {
 
     private func recordUndoSnapshot() {
         guard !isLoadingItems else { return }
+        clearActiveTitleEditingSession()
         undoStack.append(items)
         trimUndoStackIfNeeded()
         redoStack.removeAll()
@@ -659,6 +704,7 @@ final class OutlineStore: ObservableObject {
     }
 
     private func clearHistory() {
+        clearActiveTitleEditingSession()
         undoStack.removeAll()
         redoStack.removeAll()
         updateHistoryState()
@@ -679,6 +725,23 @@ final class OutlineStore: ObservableObject {
     private func updateHistoryState() {
         canUndo = !undoStack.isEmpty
         canRedo = !redoStack.isEmpty
+    }
+
+    private func recordActiveTitleEditIfNeeded(for id: UUID) {
+        guard activeTitleEditID == id,
+              !hasRecordedActiveTitleEdit,
+              let snapshot = activeTitleEditSnapshot else { return }
+        undoStack.append(snapshot)
+        trimUndoStackIfNeeded()
+        redoStack.removeAll()
+        hasRecordedActiveTitleEdit = true
+        updateHistoryState()
+    }
+
+    private func clearActiveTitleEditingSession() {
+        activeTitleEditID = nil
+        activeTitleEditSnapshot = nil
+        hasRecordedActiveTitleEdit = false
     }
 
     private static func makeStorageURL() -> (url: URL, isUsingICloud: Bool) {
@@ -829,14 +892,21 @@ final class OutlineStore: ObservableObject {
         ]
     }
 
-    private func ensureTaskBuckets() {
+    @discardableResult
+    private func ensureTaskBuckets() -> Bool {
+        var didRepair = false
         if let taskIndex = items.firstIndex(where: { isTitle($0.title, equalTo: taskRootTitle) }) {
-            items[taskIndex].isExpanded = true
+            if !items[taskIndex].isExpanded {
+                items[taskIndex].isExpanded = true
+                didRepair = true
+            }
             if !items[taskIndex].children.contains(where: { isTitle($0.title, equalTo: inboxTaskTitle) }) {
                 items[taskIndex].children.append(OutlineItem(title: inboxTaskTitle))
+                didRepair = true
             }
             if !items[taskIndex].children.contains(where: { isTitle($0.title, equalTo: laterTaskTitle) }) {
                 items[taskIndex].children.append(OutlineItem(title: laterTaskTitle))
+                didRepair = true
             }
         } else {
             items.append(
@@ -848,7 +918,9 @@ final class OutlineStore: ObservableObject {
                     ]
                 )
             )
+            didRepair = true
         }
+        return didRepair
     }
 
     private func taskBucket(for selectedTag: String?) -> OutlineItem? {

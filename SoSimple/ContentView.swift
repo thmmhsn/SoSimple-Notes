@@ -61,7 +61,9 @@ private func outlineItemsFromPasteboard(_ pasteboard: NSPasteboard) -> [OutlineI
         let data = pasteboard.data(forType: outlineItemsPasteboardType),
         let items = try? JSONDecoder().decode([OutlineItem].self, from: data),
         !items.isEmpty {
-        return items
+        // Clipboard JSON survives multiple paste operations. Recreate IDs each time
+        // so repeated pastes never introduce duplicate outline identities.
+        return items.map(copyForPaste)
     }
 
     for source in attributedPasteSources {
@@ -763,6 +765,10 @@ final class OutlineStore: ObservableObject {
         parentIDs
     }
 
+    func parentID(for id: UUID) -> UUID? {
+        parentByID[id]
+    }
+
     func title(for id: UUID) -> String {
         itemSummaries[id]?.title ?? ""
     }
@@ -914,12 +920,14 @@ final class OutlineStore: ObservableObject {
 
     func addRoot() -> UUID {
         let item = OutlineItem(title: "")
+        recordUndoSnapshot(actionName: "New Note")
         items.append(item)
         return item.id
     }
 
     func addSibling(after id: UUID) -> UUID {
         let sibling = OutlineItem(title: "")
+        recordUndoSnapshot(actionName: "New Note")
         if insert(sibling, after: id, in: &items) {
             return sibling.id
         }
@@ -929,6 +937,8 @@ final class OutlineStore: ObservableObject {
 
     func addChild(to id: UUID) -> UUID {
         let child = OutlineItem(title: "")
+        guard itemSummaries[id] != nil else { return child.id }
+        recordUndoSnapshot(actionName: "New Note")
         update(id) { item in
             item.isExpanded = true
             item.children.append(child)
@@ -938,6 +948,8 @@ final class OutlineStore: ObservableObject {
 
     func addFirstChild(to id: UUID) -> UUID {
         let child = OutlineItem(title: "")
+        guard itemSummaries[id] != nil else { return child.id }
+        recordUndoSnapshot(actionName: "New Note")
         update(id) { item in
             item.isExpanded = true
             item.children.insert(child, at: item.children.startIndex)
@@ -947,6 +959,7 @@ final class OutlineStore: ObservableObject {
 
     func pasteOutline(_ pastedItems: [OutlineItem], at id: UUID) -> UUID? {
         guard !pastedItems.isEmpty else { return nil }
+        recordUndoSnapshot(actionName: "Paste Notes")
 
         if title(for: id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             var remainingItems = pastedItems
@@ -972,6 +985,8 @@ final class OutlineStore: ObservableObject {
     }
 
     func indent(_ id: UUID, under parentID: UUID) {
+        guard itemSummaries[id] != nil, itemSummaries[parentID] != nil else { return }
+        recordUndoSnapshot(actionName: "Indent Note")
         guard let item = remove(id, from: &items) else {
             return
         }
@@ -982,12 +997,16 @@ final class OutlineStore: ObservableObject {
     }
 
     func outdent(_ id: UUID) {
+        guard parentByID[id] != nil else { return }
+        recordUndoSnapshot(actionName: "Outdent Note")
         _ = outdent(id, in: &items)
     }
 
     func move(_ id: UUID, to placement: OutlineDropPlacement, relativeTo targetID: UUID) -> Bool {
         guard id != targetID else { return false }
         guard !isAncestor(id, of: targetID) else { return false }
+        guard itemSummaries[id] != nil, itemSummaries[targetID] != nil else { return false }
+        recordUndoSnapshot(actionName: "Move Note")
         guard let movedItem = remove(id, from: &items) else { return false }
 
         let inserted: Bool
@@ -1011,22 +1030,30 @@ final class OutlineStore: ObservableObject {
         guard title(for: id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return false
         }
-
+        guard itemSummaries[id] != nil else { return false }
+        recordUndoSnapshot(actionName: "Delete Note")
         return remove(id, from: &items) != nil
     }
 
     func removeItem(with id: UUID) -> Bool {
-        remove(id, from: &items) != nil
+        guard itemSummaries[id] != nil else { return false }
+        recordUndoSnapshot(actionName: "Delete Note")
+        return remove(id, from: &items) != nil
     }
 
     func removeItems(with ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
+        guard ids.contains(where: { itemSummaries[$0] != nil }) else { return }
+        recordUndoSnapshot(actionName: ids.count == 1 ? "Delete Note" : "Delete Notes")
         removeItems(with: ids, from: &items)
     }
 
-    func replaceItem(with id: UUID, using replacement: OutlineItem) -> Bool {
+    func replaceItem(with id: UUID, using replacement: OutlineItem, actionName: String = "Edit Note") -> Bool {
+        guard itemSummaries[id] != nil else { return false }
         var replacement = replacement
         replacement.id = id
+        guard item(for: id) != replacement else { return true }
+        recordUndoSnapshot(actionName: actionName)
         return update(id) { item in
             item = replacement
         }
@@ -1040,6 +1067,7 @@ final class OutlineStore: ObservableObject {
 
     func toggleComplete(_ id: UUID) {
         guard var summary = itemSummaries[id] else { return }
+        recordUndoSnapshot(actionName: summary.isComplete ? "Mark Note Open" : "Complete Note")
 
         isApplyingIncrementalMutation = true
         shouldInvalidateDerivedCachesAfterIncrementalMutation = false
@@ -1064,6 +1092,35 @@ final class OutlineStore: ObservableObject {
         var copiedItems: [OutlineItem] = []
         appendCopyableItems(in: items, selectedIDs: ids, to: &copiedItems)
         return copiedItems
+    }
+
+    private func recordUndoSnapshot(actionName: String) {
+        guard !isLoadingItems else { return }
+        let undoManager = NSApp.keyWindow?.firstResponder?.undoManager ?? NSApp.keyWindow?.undoManager
+        guard let undoManager else { return }
+        registerUndoRestoration(of: items, actionName: actionName, with: undoManager)
+    }
+
+    private func registerUndoRestoration(
+        of snapshot: [OutlineItem],
+        actionName: String,
+        with undoManager: UndoManager
+    ) {
+        undoManager.registerUndo(withTarget: self) { [weak undoManager] store in
+            guard let undoManager else { return }
+            store.restoreUndoSnapshot(snapshot, actionName: actionName, with: undoManager)
+        }
+        undoManager.setActionName(actionName)
+    }
+
+    private func restoreUndoSnapshot(
+        _ snapshot: [OutlineItem],
+        actionName: String,
+        with undoManager: UndoManager
+    ) {
+        let inverseSnapshot = items
+        registerUndoRestoration(of: inverseSnapshot, actionName: actionName, with: undoManager)
+        items = snapshot
     }
 
     private static func makeStorageURL() -> URL {
@@ -1661,7 +1718,6 @@ struct ContentView: View {
     let hidesCompletedItems: Bool
     let onAIContextChange: (UUID?) -> Void
     @Binding private var focusRequest: UUID?
-    @Environment(\.undoManager) private var undoManager
     @State private var paneID = UUID()
     @State private var editingItemID: UUID?
     @State private var focusedItemID: UUID?
@@ -1735,6 +1791,12 @@ struct ContentView: View {
                     },
                     onCopyOutline: {
                         copyCurrentOutlineItems()
+                    },
+                    onCutOutline: {
+                        cutSelectedOutlineItems()
+                    },
+                    onPasteOutline: {
+                        pasteOutlineAfterSelection()
                     }
                 )
                 .frame(width: 0, height: 0)
@@ -1767,6 +1829,9 @@ struct ContentView: View {
         .onAppear {
             initializeCollapsedItemsIfNeeded()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .copyContentViewSelection)) { _ in
+            _ = copyCurrentOutlineItems()
+        }
         .frame(minWidth: minimumWidth, minHeight: 520)
     }
 
@@ -1776,6 +1841,10 @@ struct ContentView: View {
             Divider()
             ScrollView {
                 ZStack(alignment: .topLeading) {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .gesture(selectionDragGesture)
+
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if let focusedItem {
                             FocusedTitleTextField(
@@ -1848,12 +1917,10 @@ struct ContentView: View {
                                     if store.childCount(for: item.id) > 0 && !collapsedItemIDs.contains(item.id) {
                                         collapsedItemIDs.remove(item.id)
                                         let newID = store.addFirstChild(to: item.id)
-                                        registerUndoForCreatedItem(newID)
                                         onAIContextChange(aiContextItemID(preferred: newID))
                                         editingItemID = newID
                                     } else {
                                         let newID = store.addSibling(after: item.id)
-                                        registerUndoForCreatedItem(newID)
                                         onAIContextChange(aiContextItemID(preferred: newID))
                                         editingItemID = newID
                                     }
@@ -1913,18 +1980,6 @@ struct ContentView: View {
                 }
                 .coordinateSpace(name: "outlineSelection")
                 .frame(maxWidth: .infinity, alignment: .topLeading)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 4, coordinateSpace: .named("outlineSelection"))
-                        .onChanged { value in
-                            updateSelectionDrag(to: value.location)
-                        }
-                        .onEnded { value in
-                            updateSelectionDrag(to: value.location)
-                            selectionDragStart = nil
-                            selectionDragCurrent = nil
-                        }
-                )
                 .onPreferenceChange(RowFramePreferenceKey.self) { frames in
                     rowFrames = frames
                 }
@@ -2002,12 +2057,10 @@ struct ContentView: View {
         if let focusedItemID {
             collapsedItemIDs.remove(focusedItemID)
             let newID = store.addChild(to: focusedItemID)
-            registerUndoForCreatedItem(newID)
             onAIContextChange(focusedItemID)
             editingItemID = newID
         } else {
             let newID = store.addRoot()
-            registerUndoForCreatedItem(newID)
             onAIContextChange(newID)
             editingItemID = newID
         }
@@ -2017,6 +2070,18 @@ struct ContentView: View {
         if !selectedItemIDs.isEmpty {
             selectedItemIDs = []
         }
+    }
+
+    private var selectionDragGesture: some Gesture {
+        DragGesture(minimumDistance: 4, coordinateSpace: .named("outlineSelection"))
+            .onChanged { value in
+                updateSelectionDrag(to: value.location)
+            }
+            .onEnded { value in
+                updateSelectionDrag(to: value.location)
+                selectionDragStart = nil
+                selectionDragCurrent = nil
+            }
     }
 
     private func requestDeleteSelection() {
@@ -2049,6 +2114,53 @@ struct ContentView: View {
         return copyOutlineItemsToPasteboard(items)
     }
 
+    private func cutSelectedOutlineItems() -> Bool {
+        guard !selectedItemIDs.isEmpty, copyCurrentOutlineItems() else { return false }
+
+        store.removeItems(with: selectedItemIDs)
+        selectedItemIDs = []
+        editingItemID = nil
+        isFocusedTitleEditing = false
+        onAIContextChange(aiContextItemID(preferred: focusedItemID))
+        return true
+    }
+
+    private func pasteOutlineAfterSelection() -> Bool {
+        var pastedItems = outlineItemsFromPasteboard(.general)
+        if pastedItems.isEmpty,
+           let text = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !text.isEmpty,
+           !text.contains("\n"),
+           !text.contains("\r") {
+            pastedItems = [OutlineItem(title: text)]
+        }
+        guard let anchorID = lastSelectedRootItemID, !pastedItems.isEmpty else { return false }
+        guard let pastedID = store.pasteOutline(pastedItems, at: anchorID) else {
+            return false
+        }
+
+        selectedItemIDs = []
+        editingItemID = pastedID
+        onAIContextChange(aiContextItemID(preferred: pastedID))
+        return true
+    }
+
+    private var lastSelectedRootItemID: UUID? {
+        visibleItems
+            .map(\.id)
+            .last { id in
+                guard selectedItemIDs.contains(id) else { return false }
+                var ancestorID = store.parentID(for: id)
+                while let currentID = ancestorID {
+                    if selectedItemIDs.contains(currentID) {
+                        return false
+                    }
+                    ancestorID = store.parentID(for: currentID)
+                }
+                return true
+            }
+    }
+
     private func moveDraggedItem(_ id: UUID, to placement: OutlineDropPlacement, relativeTo targetID: UUID) {
         activeDropTarget = nil
         draggedItemID = nil
@@ -2059,15 +2171,6 @@ struct ContentView: View {
         selectedItemIDs = []
         editingItemID = id
         onAIContextChange(aiContextItemID(preferred: id))
-    }
-
-    private func registerUndoForCreatedItem(_ id: UUID) {
-        undoManager?.registerUndo(withTarget: store) { store in
-            Task { @MainActor in
-                _ = store.removeItem(with: id)
-            }
-        }
-        undoManager?.setActionName("New Note")
     }
 
     private func updateSelectionDrag(to location: CGPoint) {
@@ -2195,6 +2298,7 @@ struct WorkspaceView: View {
     @State private var aiEditInstruction = ""
     @State private var isAIEditSubmitting = false
     @State private var aiEditErrorMessage: String?
+    @State private var pendingAIEdit: PendingAIEdit?
 
     var body: some View {
         ZStack {
@@ -2279,6 +2383,10 @@ struct WorkspaceView: View {
                     instruction: $aiEditInstruction,
                     isSubmitting: $isAIEditSubmitting,
                     errorMessage: $aiEditErrorMessage,
+                    onProposalReady: { proposal in
+                        isAIEditorPresented = false
+                        pendingAIEdit = proposal
+                    },
                     onDismiss: {
                         isAIEditorPresented = false
                     }
@@ -2288,6 +2396,9 @@ struct WorkspaceView: View {
         }
         .background(
             WorkspaceCommandReceiver(
+                onCopySelection: {
+                    NotificationCenter.default.post(name: .copyContentViewSelection, object: nil)
+                },
                 onToggleSplitView: {
                     isSplitViewEnabled.toggle()
                 },
@@ -2309,6 +2420,9 @@ struct WorkspaceView: View {
                 }
             )
         )
+        .sheet(item: $pendingAIEdit) { proposal in
+            AIEditDiffSheet(store: store, proposal: proposal)
+        }
         .frame(minWidth: 920, minHeight: 520)
         .toolbar {
             Button {
@@ -2354,14 +2468,23 @@ struct WorkspaceView: View {
     }
 }
 
+struct PendingAIEdit: Identifiable {
+    let id = UUID()
+    let targetItemID: UUID
+    let path: [String]
+    let instruction: String
+    let originalNode: OutlineItem
+    let editedNode: OutlineItem
+}
+
 struct CodexEditView: View {
     @ObservedObject var store: OutlineStore
     let targetItemID: UUID?
     @Binding var instruction: String
     @Binding var isSubmitting: Bool
     @Binding var errorMessage: String?
+    let onProposalReady: (PendingAIEdit) -> Void
     let onDismiss: () -> Void
-    @Environment(\.undoManager) private var undoManager
     @FocusState private var isPromptFocused: Bool
     @Environment(\.colorScheme) private var colorScheme
 
@@ -2453,29 +2576,345 @@ struct CodexEditView: View {
                     throw CodexNodeEditError.missingNode
                 }
 
+                let path = store.path(for: targetItemID)
                 let editedNode = try await CodexNodeEditor.edit(
                     node: node,
-                    path: store.path(for: targetItemID),
+                    path: path,
                     instruction: instruction
                 )
 
-                guard store.replaceItem(with: targetItemID, using: editedNode) else {
-                    throw CodexNodeEditError.missingNode
-                }
-
-                undoManager?.registerUndo(withTarget: store) { store in
-                    Task { @MainActor in
-                        _ = store.replaceItem(with: targetItemID, using: node)
-                    }
-                }
-                undoManager?.setActionName("Edit with AI")
                 errorMessage = nil
                 isSubmitting = false
-                onDismiss()
+                onProposalReady(
+                    PendingAIEdit(
+                        targetItemID: targetItemID,
+                        path: path,
+                        instruction: instruction,
+                        originalNode: node,
+                        editedNode: editedNode
+                    )
+                )
             } catch {
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 isSubmitting = false
             }
+        }
+    }
+}
+
+struct AIEditDiffSheet: View {
+    @ObservedObject var store: OutlineStore
+    let proposal: PendingAIEdit
+    @Environment(\.dismiss) private var dismiss
+    @State private var applyErrorMessage: String?
+
+    private var diffLines: [AIEditDiffLine] {
+        AIEditDiffBuilder.lines(
+            from: proposal.originalNode,
+            to: proposal.editedNode
+        )
+    }
+
+    private var addedCount: Int {
+        diffLines.count { $0.kind == .added }
+    }
+
+    private var removedCount: Int {
+        diffLines.count { $0.kind == .removed }
+    }
+
+    private var hasChanges: Bool {
+        addedCount > 0 || removedCount > 0
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            diff
+            Divider()
+            footer
+        }
+        .frame(width: 760, height: 620)
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Label("Review AI Edit", systemImage: "sparkles")
+                    .font(.title2.weight(.semibold))
+
+                Spacer()
+
+                if hasChanges {
+                    HStack(spacing: 10) {
+                        Text("+\(addedCount)")
+                            .foregroundStyle(.green)
+                        Text("−\(removedCount)")
+                            .foregroundStyle(.red)
+                    }
+                    .font(.system(.subheadline, design: .monospaced, weight: .semibold))
+                }
+            }
+
+            Text(proposal.path.filter { !$0.isEmpty }.joined(separator: " › "))
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            Text(proposal.instruction)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        }
+        .padding(20)
+    }
+
+    private var diff: some View {
+        Group {
+            if hasChanges {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(diffLines) { line in
+                            AIEditDiffRow(line: line)
+                        }
+                    }
+                    .padding(.vertical, 8)
+                }
+                .background(Color(nsColor: .textBackgroundColor))
+            } else {
+                ContentUnavailableView(
+                    "No Changes Proposed",
+                    systemImage: "checkmark.circle",
+                    description: Text("Codex returned the note without changing it.")
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var footer: some View {
+        VStack(spacing: 10) {
+            if let applyErrorMessage {
+                Text(applyErrorMessage)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            HStack {
+                Text(hasChanges ? "The note will not change until you apply this edit." : "There is nothing to apply.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Button(hasChanges ? "Cancel" : "Close") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                if hasChanges {
+                    Button("Apply Changes") {
+                        apply()
+                    }
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+        .padding(20)
+    }
+
+    private func apply() {
+        guard store.item(for: proposal.targetItemID) == proposal.originalNode else {
+            applyErrorMessage = "This note changed after the preview was generated. Cancel and run the AI edit again."
+            return
+        }
+
+        guard store.replaceItem(
+            with: proposal.targetItemID,
+            using: proposal.editedNode,
+            actionName: "Edit with AI"
+        ) else {
+            applyErrorMessage = CodexNodeEditError.missingNode.errorDescription
+            return
+        }
+
+        dismiss()
+    }
+}
+
+private struct AIEditDiffSourceLine {
+    let nodeID: UUID
+    let depth: Int
+    let text: String
+}
+
+private struct AIEditDiffLine: Identifiable {
+    enum Kind: Equatable {
+        case unchanged
+        case removed
+        case added
+    }
+
+    let id = UUID()
+    let kind: Kind
+    let depth: Int
+    let text: String
+}
+
+private enum AIEditDiffBuilder {
+    static func lines(from originalNode: OutlineItem, to editedNode: OutlineItem) -> [AIEditDiffLine] {
+        let originalLines = sourceLines(for: originalNode)
+        let editedLines = sourceLines(for: editedNode)
+        let difference = editedLines.difference(from: originalLines) { before, after in
+            before.nodeID == after.nodeID
+        }
+        var removalOffsets = Set<Int>()
+        var insertionOffsets = Set<Int>()
+
+        for change in difference {
+            switch change {
+            case .remove(let offset, _, _):
+                removalOffsets.insert(offset)
+            case .insert(let offset, _, _):
+                insertionOffsets.insert(offset)
+            }
+        }
+
+        var lines: [AIEditDiffLine] = []
+        var originalIndex = 0
+        var editedIndex = 0
+
+        while originalIndex < originalLines.count || editedIndex < editedLines.count {
+            if originalIndex < originalLines.count, removalOffsets.contains(originalIndex) {
+                lines.append(diffLine(.removed, from: originalLines[originalIndex]))
+                originalIndex += 1
+                continue
+            }
+
+            if editedIndex < editedLines.count, insertionOffsets.contains(editedIndex) {
+                lines.append(diffLine(.added, from: editedLines[editedIndex]))
+                editedIndex += 1
+                continue
+            }
+
+            if originalIndex < originalLines.count, editedIndex < editedLines.count {
+                let originalLine = originalLines[originalIndex]
+                let editedLine = editedLines[editedIndex]
+
+                if originalLine.depth == editedLine.depth, originalLine.text == editedLine.text {
+                    lines.append(diffLine(.unchanged, from: originalLine))
+                } else {
+                    lines.append(diffLine(.removed, from: originalLine))
+                    lines.append(diffLine(.added, from: editedLine))
+                }
+                originalIndex += 1
+                editedIndex += 1
+            } else if originalIndex < originalLines.count {
+                lines.append(diffLine(.removed, from: originalLines[originalIndex]))
+                originalIndex += 1
+            } else {
+                lines.append(diffLine(.added, from: editedLines[editedIndex]))
+                editedIndex += 1
+            }
+        }
+
+        return lines
+    }
+
+    private static func sourceLines(for root: OutlineItem) -> [AIEditDiffSourceLine] {
+        var lines: [AIEditDiffSourceLine] = []
+        append(root, depth: 0, to: &lines)
+        return lines
+    }
+
+    private static func append(
+        _ item: OutlineItem,
+        depth: Int,
+        to lines: inout [AIEditDiffSourceLine]
+    ) {
+        let completion = item.isComplete ? "[x]" : "[ ]"
+        let disclosure = item.children.isEmpty ? " " : (item.isExpanded ? "▾" : "▸")
+        let tags = item.tags.isEmpty ? "" : "  [tags: \(item.tags.joined(separator: ", "))]"
+        lines.append(
+            AIEditDiffSourceLine(
+                nodeID: item.id,
+                depth: depth,
+                text: "\(completion) \(disclosure) \(item.title)\(tags)"
+            )
+        )
+
+        for child in item.children {
+            append(child, depth: depth + 1, to: &lines)
+        }
+    }
+
+    private static func diffLine(
+        _ kind: AIEditDiffLine.Kind,
+        from sourceLine: AIEditDiffSourceLine
+    ) -> AIEditDiffLine {
+        AIEditDiffLine(
+            kind: kind,
+            depth: sourceLine.depth,
+            text: sourceLine.text
+        )
+    }
+}
+
+private struct AIEditDiffRow: View {
+    let line: AIEditDiffLine
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            Text(prefix)
+                .fontWeight(.semibold)
+                .foregroundStyle(foregroundColor)
+                .frame(width: 30)
+
+            Text(line.text)
+                .padding(.leading, CGFloat(line.depth) * 18)
+                .textSelection(.enabled)
+
+            Spacer(minLength: 12)
+        }
+        .font(.system(.body, design: .monospaced))
+        .padding(.vertical, 4)
+        .padding(.trailing, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(backgroundColor)
+    }
+
+    private var prefix: String {
+        switch line.kind {
+        case .unchanged:
+            return " "
+        case .removed:
+            return "−"
+        case .added:
+            return "+"
+        }
+    }
+
+    private var foregroundColor: Color {
+        switch line.kind {
+        case .unchanged:
+            return .secondary
+        case .removed:
+            return .red
+        case .added:
+            return .green
+        }
+    }
+
+    private var backgroundColor: Color {
+        switch line.kind {
+        case .unchanged:
+            return .clear
+        case .removed:
+            return .red.opacity(0.12)
+        case .added:
+            return .green.opacity(0.12)
         }
     }
 }
@@ -3888,6 +4327,33 @@ final class KeyHandlingTextView: NSTextView {
         }
     }
 
+    func appendInboxTaskMarkerIfNeeded() {
+        let text = string as NSString
+        let alreadyTagged = hashtagMatches(in: string).contains { match in
+            guard match.numberOfRanges > 1 else { return false }
+            return text.substring(with: match.range(at: 1)).caseInsensitiveCompare("i") == .orderedSame
+        }
+        guard !alreadyTagged else { return }
+        appendMarker("#i")
+    }
+
+    func appendProjectMarkerIfNeeded() {
+        guard !string.contains("~") else { return }
+        appendMarker("~")
+    }
+
+    private func appendMarker(_ marker: String) {
+        let currentText = string as NSString
+        let insertionRange = NSRange(location: currentText.length, length: 0)
+        let needsSeparator = string.last.map { !$0.isWhitespace } ?? false
+        let appendedText = needsSeparator ? " \(marker)" : marker
+        guard shouldChangeText(in: insertionRange, replacementString: appendedText) else { return }
+
+        textStorage?.replaceCharacters(in: insertionRange, with: appendedText)
+        didChangeText()
+        setSelectedRange(NSRange(location: insertionRange.location + (appendedText as NSString).length, length: 0))
+    }
+
     private func handleTab(_ event: NSEvent) {
         if event.modifierFlags.contains(.shift) {
             onOutdent?()
@@ -3926,6 +4392,8 @@ struct RowKeyboardMonitor: NSViewRepresentable {
     let onDeleteIfEmpty: (UUID) -> Bool
     let onDeleteSelection: () -> Void
     let onCopyOutline: () -> Bool
+    let onCutOutline: () -> Bool
+    let onPasteOutline: () -> Bool
 
     func makeNSView(context: Context) -> MonitorView {
         let view = MonitorView()
@@ -3942,6 +4410,8 @@ struct RowKeyboardMonitor: NSViewRepresentable {
         view.onDeleteIfEmpty = onDeleteIfEmpty
         view.onDeleteSelection = onDeleteSelection
         view.onCopyOutline = onCopyOutline
+        view.onCutOutline = onCutOutline
+        view.onPasteOutline = onPasteOutline
     }
 
     final class MonitorView: NSView {
@@ -3953,6 +4423,8 @@ struct RowKeyboardMonitor: NSViewRepresentable {
         var onDeleteIfEmpty: ((UUID) -> Bool)?
         var onDeleteSelection: (() -> Void)?
         var onCopyOutline: (() -> Bool)?
+        var onCutOutline: (() -> Bool)?
+        var onPasteOutline: (() -> Bool)?
         private var eventMonitor: Any?
 
         deinit {
@@ -3972,15 +4444,30 @@ struct RowKeyboardMonitor: NSViewRepresentable {
                 }
 
                 let shortcutFlags = event.modifierFlags.intersection([.command, .shift, .option, .control])
-                if shortcutFlags == [.command, .shift], self.isCopyShortcut(event) {
-                    if let firstResponder = self.window?.firstResponder as? KeyHandlingTextView {
+                if shortcutFlags == [.command], !self.selectedItemIDs.isEmpty {
+                    if self.isCutShortcut(event) {
+                        return self.onCutOutline?() == true ? nil : event
+                    }
+
+                    if self.isPasteShortcut(event) {
+                        return self.onPasteOutline?() == true ? nil : event
+                    }
+                }
+
+                if self.isCopyShortcut(event) {
+                    if shortcutFlags == [.command], !self.selectedItemIDs.isEmpty {
+                        return self.onCopyOutline?() == true ? nil : event
+                    }
+
+                    if shortcutFlags == [.command, .shift],
+                       let firstResponder = self.window?.firstResponder as? KeyHandlingTextView {
                         guard firstResponder.paneID == self.paneID else {
                             return event
                         }
                         return self.onCopyOutline?() == true ? nil : event
                     }
 
-                    if !self.selectedItemIDs.isEmpty {
+                    if shortcutFlags == [.command, .shift], !self.selectedItemIDs.isEmpty {
                         return self.onCopyOutline?() == true ? nil : event
                     }
                 }
@@ -3990,6 +4477,20 @@ struct RowKeyboardMonitor: NSViewRepresentable {
                     firstResponder.paneID == self.paneID
                 else {
                     return event
+                }
+
+                if shortcutFlags == [.command],
+                   self.selectedItemIDs.isEmpty,
+                   firstResponder.representedItemID == self.editingItemID {
+                    if self.isInboxTaskShortcut(event) {
+                        firstResponder.appendInboxTaskMarkerIfNeeded()
+                        return nil
+                    }
+
+                    if self.isProjectShortcut(event) {
+                        firstResponder.appendProjectMarkerIfNeeded()
+                        return nil
+                    }
                 }
 
                 if event.keyCode == 51 || event.keyCode == 117 {
@@ -4035,6 +4536,22 @@ struct RowKeyboardMonitor: NSViewRepresentable {
 
         private func isCopyShortcut(_ event: NSEvent) -> Bool {
             event.keyCode == 8 || event.charactersIgnoringModifiers?.lowercased() == "c"
+        }
+
+        private func isCutShortcut(_ event: NSEvent) -> Bool {
+            event.keyCode == 7 || event.charactersIgnoringModifiers?.lowercased() == "x"
+        }
+
+        private func isPasteShortcut(_ event: NSEvent) -> Bool {
+            event.keyCode == 9 || event.charactersIgnoringModifiers?.lowercased() == "v"
+        }
+
+        private func isInboxTaskShortcut(_ event: NSEvent) -> Bool {
+            event.keyCode == 34 || event.charactersIgnoringModifiers?.lowercased() == "i"
+        }
+
+        private func isProjectShortcut(_ event: NSEvent) -> Bool {
+            event.keyCode == 35 || event.charactersIgnoringModifiers?.lowercased() == "p"
         }
     }
 }
@@ -4195,6 +4712,7 @@ struct WindowTabConfigurator: NSViewRepresentable {
 }
 
 struct WorkspaceCommandReceiver: NSViewRepresentable {
+    let onCopySelection: () -> Void
     let onToggleSplitView: () -> Void
     let onTogglePinnedSidebar: () -> Void
     let onToggleTaskSidebar: () -> Void
@@ -4203,6 +4721,7 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
 
     func makeNSView(context: Context) -> ReceiverView {
         let view = ReceiverView()
+        view.onCopySelection = onCopySelection
         view.onToggleSplitView = onToggleSplitView
         view.onTogglePinnedSidebar = onTogglePinnedSidebar
         view.onToggleTaskSidebar = onToggleTaskSidebar
@@ -4213,6 +4732,7 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
     }
 
     func updateNSView(_ view: ReceiverView, context: Context) {
+        view.onCopySelection = onCopySelection
         view.onToggleSplitView = onToggleSplitView
         view.onTogglePinnedSidebar = onTogglePinnedSidebar
         view.onToggleTaskSidebar = onToggleTaskSidebar
@@ -4221,6 +4741,7 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
     }
 
     final class ReceiverView: NSView {
+        var onCopySelection: (() -> Void)?
         var onToggleSplitView: (() -> Void)?
         var onTogglePinnedSidebar: (() -> Void)?
         var onToggleTaskSidebar: (() -> Void)?
@@ -4266,6 +4787,15 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
                     return event
                 }
             }
+
+            observers.append(NotificationCenter.default.addObserver(
+                forName: .copyWorkspaceSelection,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self, self.isActiveWindow else { return }
+                self.onCopySelection?()
+            })
 
             observers.append(NotificationCenter.default.addObserver(
                 forName: .toggleWorkspaceSplitView,
@@ -4320,6 +4850,8 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
 }
 
 extension Notification.Name {
+    static let copyWorkspaceSelection = Notification.Name("SoSimpleCopyWorkspaceSelection")
+    static let copyContentViewSelection = Notification.Name("SoSimpleCopyContentViewSelection")
     static let toggleWorkspaceSplitView = Notification.Name("SoSimpleToggleWorkspaceSplitView")
     static let toggleWorkspacePinnedSidebar = Notification.Name("SoSimpleToggleWorkspacePinnedSidebar")
     static let toggleWorkspaceTaskSidebar = Notification.Name("SoSimpleToggleWorkspaceTaskSidebar")
