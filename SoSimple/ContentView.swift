@@ -337,6 +337,19 @@ enum OutlineDropPlacement: Equatable {
     case child
 }
 
+/// The note currently being dragged anywhere in the app. Drop targets only react
+/// while this is set, so late drag callbacks after a drop can't leave a stale
+/// drop indicator behind.
+@MainActor
+enum OutlineDragSession {
+    static var activeItemID: UUID?
+}
+
+struct OutlineItemLocation: Equatable {
+    let parentID: UUID?
+    let index: Int
+}
+
 struct OutlineDropTarget: Equatable {
     let id: UUID
     let placement: OutlineDropPlacement
@@ -984,46 +997,83 @@ final class OutlineStore: ObservableObject {
         return pastedItems.first?.id
     }
 
+    func location(of id: UUID) -> OutlineItemLocation? {
+        location(of: id, parentID: nil, in: items)
+    }
+
+    /// Whether `id` may be dropped before, after or inside `targetID`.
+    func canMove(_ id: UUID, relativeTo targetID: UUID) -> Bool {
+        id != targetID
+            && !isAncestor(id, of: targetID)
+            && itemSummaries[id] != nil
+            && itemSummaries[targetID] != nil
+    }
+
     func indent(_ id: UUID, under parentID: UUID) {
-        guard itemSummaries[id] != nil, itemSummaries[parentID] != nil else { return }
-        recordUndoSnapshot(actionName: "Indent Note")
-        guard let item = remove(id, from: &items) else {
-            return
-        }
-
-        update(parentID) { parent in
-            parent.children.append(item)
+        guard id != parentID, !isAncestor(id, of: parentID) else { return }
+        _ = mutateAtomically(actionName: "Indent Note") { source in
+            guard let item = remove(id, from: &source) else { return false }
+            return insertAsChild(item, of: parentID, in: &source)
         }
     }
 
-    func outdent(_ id: UUID) {
-        guard parentByID[id] != nil else { return }
-        recordUndoSnapshot(actionName: "Outdent Note")
-        _ = outdent(id, in: &items)
+    /// Indents `id` so it becomes the last child of its previous sibling.
+    /// Returns the new parent's ID, or nil if the item has no previous sibling.
+    @discardableResult
+    func indentUnderPreviousSibling(_ id: UUID, skippingCompleted: Bool = false) -> UUID? {
+        guard let location = location(of: id) else { return nil }
+        let siblings = location.parentID.flatMap { findItem(with: $0, in: items)?.children } ?? items
+        guard location.index > siblings.startIndex else { return nil }
+
+        let newParentID = siblings[..<location.index]
+            .last { !skippingCompleted || !$0.isComplete }?
+            .id
+        guard let newParentID else { return nil }
+
+        let didMove = mutateAtomically(actionName: "Indent Note") { source in
+            guard let item = remove(id, from: &source) else { return false }
+            return insertAsChild(item, of: newParentID, in: &source)
+        }
+        return didMove ? newParentID : nil
     }
 
+    @discardableResult
+    func outdent(_ id: UUID) -> Bool {
+        mutateAtomically(actionName: "Outdent Note") { source in
+            outdent(id, in: &source)
+        }
+    }
+
+    @discardableResult
     func move(_ id: UUID, to placement: OutlineDropPlacement, relativeTo targetID: UUID) -> Bool {
-        guard id != targetID else { return false }
-        guard !isAncestor(id, of: targetID) else { return false }
-        guard itemSummaries[id] != nil, itemSummaries[targetID] != nil else { return false }
-        recordUndoSnapshot(actionName: "Move Note")
-        guard let movedItem = remove(id, from: &items) else { return false }
+        guard canMove(id, relativeTo: targetID) else { return false }
 
-        let inserted: Bool
-        switch placement {
-        case .before:
-            inserted = insert(movedItem, before: targetID, in: &items)
-        case .after:
-            inserted = insert(movedItem, after: targetID, in: &items)
-        case .child:
-            inserted = insertAsChild(movedItem, of: targetID, in: &items)
+        return mutateAtomically(actionName: "Move Note") { source in
+            guard let movedItem = remove(id, from: &source) else { return false }
+
+            switch placement {
+            case .before:
+                return insert(movedItem, before: targetID, in: &source)
+            case .after:
+                return insert(movedItem, after: targetID, in: &source)
+            case .child:
+                return insertAsChild(movedItem, of: targetID, in: &source)
+            }
+        }
+    }
+
+    /// Moves `id` to an explicit parent/index. Used for dropping
+    /// an item as the first child of an expanded row.
+    @discardableResult
+    func move(_ id: UUID, to location: OutlineItemLocation) -> Bool {
+        if let parentID = location.parentID {
+            guard parentID != id, !isAncestor(id, of: parentID) else { return false }
         }
 
-        if !inserted {
-            items.append(movedItem)
+        return mutateAtomically(actionName: "Move Note") { source in
+            guard let movedItem = remove(id, from: &source) else { return false }
+            return insert(movedItem, at: location, in: &source)
         }
-
-        return inserted
     }
 
     func removeIfEmpty(_ id: UUID) -> Bool {
@@ -1410,6 +1460,40 @@ final class OutlineStore: ObservableObject {
             }
         }
         return false
+    }
+
+    /// Applies a structural change to a copy of the tree and publishes it in a
+    /// single assignment, so a failed step never loses or duplicates items.
+    private func mutateAtomically(actionName: String, _ change: (inout [OutlineItem]) -> Bool) -> Bool {
+        var updatedItems = items
+        guard change(&updatedItems) else { return false }
+        recordUndoSnapshot(actionName: actionName)
+        items = updatedItems
+        return true
+    }
+
+    private func location(of id: UUID, parentID: UUID?, in source: [OutlineItem]) -> OutlineItemLocation? {
+        for (index, item) in source.enumerated() {
+            if item.id == id {
+                return OutlineItemLocation(parentID: parentID, index: index)
+            }
+            if let location = location(of: id, parentID: item.id, in: item.children) {
+                return location
+            }
+        }
+        return nil
+    }
+
+    private func insert(_ item: OutlineItem, at location: OutlineItemLocation, in source: inout [OutlineItem]) -> Bool {
+        guard let parentID = location.parentID else {
+            source.insert(item, at: min(max(location.index, 0), source.count))
+            return true
+        }
+
+        return update(parentID, in: &source) { parent in
+            parent.isExpanded = true
+            parent.children.insert(item, at: min(max(location.index, 0), parent.children.count))
+        }
     }
 
     private func remove(_ id: UUID, from source: inout [OutlineItem]) -> OutlineItem? {
@@ -1806,6 +1890,7 @@ struct ContentView: View {
                     onMouseUp: {
                         activeDropTarget = nil
                         draggedItemID = nil
+                        OutlineDragSession.activeItemID = nil
                     }
                 )
                 .frame(width: 0, height: 0)
@@ -1933,17 +2018,10 @@ struct ContentView: View {
                                     }
                                 },
                                 onIndent: {
-                                    if let parentID = previousVisibleItem(before: item.id) {
-                                        store.indent(item.id, under: parentID)
-                                        collapsedItemIDs.remove(parentID)
-                                        onAIContextChange(aiContextItemID(preferred: item.id))
-                                        editingItemID = item.id
-                                    }
+                                    indentItem(item.id)
                                 },
                                 onOutdent: {
-                                    store.outdent(item.id)
-                                    onAIContextChange(aiContextItemID(preferred: item.id))
-                                    editingItemID = item.id
+                                    outdentItem(item.id)
                                 },
                                 onToggleComplete: {
                                     store.toggleComplete(item.id)
@@ -1953,6 +2031,9 @@ struct ContentView: View {
                                 },
                                 onMoveDrop: { draggedID, placement in
                                     moveDraggedItem(draggedID, to: placement, relativeTo: item.id)
+                                },
+                                canAcceptDrop: { draggedID in
+                                    store.canMove(draggedID, relativeTo: item.id)
                                 }
                             )
                             .background(
@@ -2164,13 +2245,51 @@ struct ContentView: View {
     private func moveDraggedItem(_ id: UUID, to placement: OutlineDropPlacement, relativeTo targetID: UUID) {
         activeDropTarget = nil
         draggedItemID = nil
-        guard store.move(id, to: placement, relativeTo: targetID) else { return }
-        if placement == .child {
+        DispatchQueue.main.async {
+            activeDropTarget = nil
+        }
+        guard store.canMove(id, relativeTo: targetID) else { return }
+
+        // The "after" indicator of an expanded row with children is drawn between
+        // the row and its first child, so drop there instead of after the subtree.
+        let dropsAsFirstChild = placement == .after
+            && store.childCount(for: targetID) > 0
+            && !collapsedItemIDs.contains(targetID)
+            && nextVisibleItem(after: targetID).map { store.parentID(for: $0) == targetID } == true
+
+        let didMove: Bool
+        if dropsAsFirstChild {
+            didMove = store.move(id, to: OutlineItemLocation(parentID: targetID, index: 0))
+        } else {
+            didMove = store.move(id, to: placement, relativeTo: targetID)
+        }
+        guard didMove else { return }
+
+        if placement == .child || dropsAsFirstChild {
             collapsedItemIDs.remove(targetID)
         }
         selectedItemIDs = []
         editingItemID = id
         onAIContextChange(aiContextItemID(preferred: id))
+    }
+
+    private func indentItem(_ id: UUID) {
+        guard let newParentID = store.indentUnderPreviousSibling(id, skippingCompleted: hidesCompletedItems)
+        else { return }
+
+        collapsedItemIDs.remove(newParentID)
+        onAIContextChange(aiContextItemID(preferred: id))
+        editingItemID = id
+    }
+
+    private func outdentItem(_ id: UUID) {
+        // Outdenting a direct child of the focused note would move it out of view.
+        guard let parentID = store.parentID(for: id), parentID != focusedItemID,
+              store.outdent(id)
+        else { return }
+
+        onAIContextChange(aiContextItemID(preferred: id))
+        editingItemID = id
     }
 
     private func updateSelectionDrag(to location: CGPoint) {
@@ -3548,6 +3667,7 @@ struct OutlineRow: View {
     let onToggleComplete: () -> Void
     let onDeleteIfEmpty: () -> Bool
     let onMoveDrop: (UUID, OutlineDropPlacement) -> Void
+    var canAcceptDrop: (UUID) -> Bool = { _ in true }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -3639,7 +3759,8 @@ struct OutlineRow: View {
                 targetID: item.id,
                 activeDropTarget: $activeDropTarget,
                 draggedItemID: $draggedItemID,
-                onMoveDrop: onMoveDrop
+                onMoveDrop: onMoveDrop,
+                canAcceptDrop: canAcceptDrop
             )
         )
         .onDisappear {
@@ -3700,6 +3821,7 @@ struct OutlineRow: View {
         editingItemID = nil
         activeDropTarget = nil
         draggedItemID = id
+        OutlineDragSession.activeItemID = id
         return itemIDProvider(for: id)
     }
 }
@@ -3709,6 +3831,7 @@ private struct OutlineRowDropDelegate: DropDelegate {
     @Binding var activeDropTarget: OutlineDropTarget?
     @Binding var draggedItemID: UUID?
     let onMoveDrop: (UUID, OutlineDropPlacement) -> Void
+    let canAcceptDrop: (UUID) -> Bool
 
     func validateDrop(info: DropInfo) -> Bool {
         canDrop(info: info)
@@ -3738,35 +3861,19 @@ private struct OutlineRowDropDelegate: DropDelegate {
 
     func performDrop(info: DropInfo) -> Bool {
         let placement = placement(for: info)
+        let droppedID = OutlineDragSession.activeItemID
         activeDropTarget = nil
+        draggedItemID = nil
+        OutlineDragSession.activeItemID = nil
 
-        if let draggedItemID {
-            self.draggedItemID = nil
-            guard draggedItemID != targetID else { return false }
-            onMoveDrop(draggedItemID, placement)
-            return true
-        }
-
-        guard let provider = info.itemProviders(for: outlineItemDropTypes).first else {
-            draggedItemID = nil
-            return false
-        }
-
-        loadDraggedID(from: provider) { draggedID in
-            DispatchQueue.main.async {
-                self.draggedItemID = nil
-                onMoveDrop(draggedID, placement)
-            }
-        }
-
+        guard let droppedID, canAcceptDrop(droppedID) else { return false }
+        onMoveDrop(droppedID, placement)
         return true
     }
 
     private func canDrop(info: DropInfo) -> Bool {
-        if let draggedItemID {
-            return draggedItemID != targetID
-        }
-        return info.hasItemsConforming(to: outlineItemDropTypes)
+        guard let id = OutlineDragSession.activeItemID else { return false }
+        return canAcceptDrop(id)
     }
 
     private func updateDropTarget(for info: DropInfo) {
@@ -3778,45 +3885,6 @@ private struct OutlineRowDropDelegate: DropDelegate {
         }
 
         activeDropTarget = OutlineDropTarget(id: targetID, placement: placement(for: info))
-    }
-
-    private func loadDraggedID(from provider: NSItemProvider, completion: @escaping (UUID) -> Void) {
-        guard provider.hasItemConformingToTypeIdentifier(outlineItemDragUTType.identifier) else {
-            loadPlainTextDraggedID(from: provider, completion: completion)
-            return
-        }
-
-        provider.loadDataRepresentation(forTypeIdentifier: outlineItemDragUTType.identifier) { data, _ in
-            guard
-                let data,
-                let rawValue = String(data: data, encoding: .utf8),
-                let draggedID = UUID(uuidString: rawValue)
-            else {
-                loadPlainTextDraggedID(from: provider, completion: completion)
-                return
-            }
-            completion(draggedID)
-        }
-    }
-
-    private func loadPlainTextDraggedID(from provider: NSItemProvider, completion: @escaping (UUID) -> Void) {
-        provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
-            let rawValue: String?
-            if let data = item as? Data {
-                rawValue = String(data: data, encoding: .utf8)
-            } else if let string = item as? String {
-                rawValue = string
-            } else if let attributedString = item as? NSAttributedString {
-                rawValue = attributedString.string
-            } else {
-                rawValue = nil
-            }
-
-            guard let rawValue, let draggedID = UUID(uuidString: rawValue) else {
-                return
-            }
-            completion(draggedID)
-        }
     }
 
     private func placement(for info: DropInfo) -> OutlineDropPlacement {
