@@ -3,25 +3,115 @@ import UIKit
 
 private struct ContainedPhoneListRow: ViewModifier {
     let isSelected: Bool
+    var showsBackground = true
 
     func body(content: Content) -> some View {
         content
             .padding(.horizontal, 18)
-            .padding(.vertical, 14)
+            .padding(.vertical, 7)
             .frame(minHeight: 58)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(isSelected ? Color.accentColor.opacity(0.18) : Color(white: 0.10))
+                    .fill(rowFill)
             )
             .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
             .listRowSeparator(.hidden)
             .listRowBackground(Color.clear)
     }
+
+    private var rowFill: Color {
+        if isSelected {
+            return Color.accentColor.opacity(0.18)
+        }
+        return showsBackground ? Color(white: 0.10) : Color.clear
+    }
 }
 
 private extension View {
-    func containedListRow(isSelected: Bool = false) -> some View {
-        modifier(ContainedPhoneListRow(isSelected: isSelected))
+    func containedListRow(isSelected: Bool = false, showsBackground: Bool = true) -> some View {
+        modifier(ContainedPhoneListRow(isSelected: isSelected, showsBackground: showsBackground))
+    }
+
+    /// Keeps the native swipe-to-go-back gesture working in the enclosing navigation stack.
+    func interactivePopGestureEnabled() -> some View {
+        background(InteractivePopGestureEnabler().frame(width: 0, height: 0))
+    }
+
+    /// A floating circular "+" button pinned to the bottom trailing corner of the list.
+    func floatingAddButton(accessibilityLabel: String, isDisabled: Bool = false, action: @escaping () -> Void) -> some View {
+        overlay(alignment: .bottomTrailing) {
+            Button(action: action) {
+                Image(systemName: "plus")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 56, height: 56)
+                    .background(Circle().fill(Color.accentColor))
+                    .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
+            }
+            .buttonStyle(.plain)
+            .disabled(isDisabled)
+            .opacity(isDisabled ? 0.4 : 1)
+            .padding(.trailing, 20)
+            .padding(.bottom, 16)
+            .accessibilityLabel(accessibilityLabel)
+        }
+        .contentMargins(.bottom, 88, for: .scrollContent)
+    }
+}
+
+/// Finds the hosting `UINavigationController` and makes sure the edge swipe-back gesture
+/// stays enabled and wins over row swipe actions, matching native app behavior.
+private struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> Controller {
+        Controller()
+    }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.configure()
+    }
+
+    final class Controller: UIViewController, UIGestureRecognizerDelegate {
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.isUserInteractionEnabled = false
+            view.backgroundColor = .clear
+        }
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            configure()
+        }
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            configure()
+        }
+
+        func configure() {
+            guard let navigationController,
+                  let popGesture = navigationController.interactivePopGestureRecognizer else { return }
+            popGesture.isEnabled = true
+            if popGesture.delegate !== self {
+                popGesture.delegate = self
+            }
+            if #available(iOS 26.0, *) {
+                navigationController.interactiveContentPopGestureRecognizer?.isEnabled = true
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let navigationController else { return false }
+            return navigationController.viewControllers.count > 1
+                && navigationController.transitionCoordinator == nil
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            // Row swipe actions and scrolling wait for the edge swipe-back gesture to fail first.
+            otherGestureRecognizer is UIPanGestureRecognizer
+        }
     }
 }
 
@@ -86,6 +176,13 @@ private struct ReturnSubmittingTextView: UIViewRepresentable {
                 _ = textView.resignFirstResponder()
             }
         }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView textView: UITextView, context: Context) -> CGSize? {
+        let width = proposal.width ?? textView.bounds.width
+        guard width.isFinite, width > 0 else { return nil }
+        let fitted = textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        return CGSize(width: width, height: ceil(fitted.height))
     }
 
     func makeCoordinator() -> Coordinator {
@@ -199,40 +296,50 @@ struct PhoneOutlineView: View {
             return items.filter { !store.isComplete($0.id) }
         }()
 
-        return List {
-            if let focused = store.focusedItem(focusedItemID: focusedItemID) {
-                Section {
-                    focusedTitleRow(focused)
+        return ScrollViewReader { scrollProxy in
+            List {
+                if let focused = store.focusedItem(focusedItemID: focusedItemID) {
+                    Section {
+                        focusedTitleRow(focused)
+                    }
                 }
-            }
 
-            if !pinnedItems.isEmpty {
+                if !pinnedItems.isEmpty {
+                    Section {
+                        ForEach(pinnedItems) { item in
+                            pinnedRow(item)
+                        }
+                    } header: {
+                        Text("Pinned")
+                    }
+                }
+
                 Section {
-                    ForEach(pinnedItems) { item in
-                        pinnedRow(item)
+                    ForEach(visibleItems) { item in
+                        outlineRow(item, focusedItemID: focusedItemID)
                     }
                 } header: {
-                    Text("Pinned")
+                    if focusedItemID == nil {
+                        Text("All Notes")
+                    }
                 }
             }
-
-            Section {
-                ForEach(visibleItems) { item in
-                    outlineRow(item, focusedItemID: focusedItemID)
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(Color.black)
+            .floatingAddButton(
+                accessibilityLabel: focusedItemID == nil ? "Add Note" : "Add Subnote",
+                isDisabled: isSelecting
+            ) {
+                let newID = addItemForCurrentView(focusedItemID: focusedItemID)
+                DispatchQueue.main.async {
+                    withAnimation {
+                        scrollProxy.scrollTo(newID, anchor: .bottom)
+                    }
                 }
-            } header: {
-                if focusedItemID == nil {
-                    Text("All Notes")
-                }
-            }
-
-            Section {
-                addNoteRow(focusedItemID: focusedItemID)
             }
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .background(Color.black)
+        .interactivePopGestureEnabled()
         .navigationTitle(navigationTitle(focusedItemID: focusedItemID))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -263,22 +370,6 @@ struct PhoneOutlineView: View {
                 .accessibilityLabel("Search notes")
             }
         }
-    }
-
-    private func addNoteRow(focusedItemID: UUID?) -> some View {
-        Button {
-            addItemForCurrentView(focusedItemID: focusedItemID)
-        } label: {
-            Label(
-                focusedItemID == nil ? "Add Note" : "Add Subnote",
-                systemImage: "plus.circle.fill"
-            )
-            .font(.body.weight(.semibold))
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-        }
-        .buttonStyle(.plain)
-        .disabled(isSelecting)
-        .containedListRow()
     }
 
     private func navigationTitle(focusedItemID: UUID?) -> String {
@@ -388,7 +479,7 @@ struct PhoneOutlineView: View {
             }
         }
         .padding(.vertical, 4)
-        .containedListRow()
+        .containedListRow(showsBackground: false)
     }
 
     private func pinnedRow(_ item: TaggedOutlineItem) -> some View {
@@ -423,7 +514,7 @@ struct PhoneOutlineView: View {
         )
         let isComplete = store.isComplete(item.id)
 
-        return HStack(alignment: .top, spacing: 8) {
+        return HStack(alignment: .center, spacing: 8) {
             if isSelecting {
                 Button {
                     toggleSelection(item.id)
@@ -461,7 +552,6 @@ struct PhoneOutlineView: View {
                         submitOutlineRow(item.id)
                     }
                 )
-                .frame(minHeight: 44)
                 .strikethrough(isComplete)
 
                 NavigationLink(value: PhoneNotesRoute.note(item.id)) {
@@ -571,15 +661,16 @@ struct PhoneOutlineView: View {
         }
     }
 
-    private func addItemForCurrentView(focusedItemID: UUID?) {
+    @discardableResult
+    private func addItemForCurrentView(focusedItemID: UUID?) -> UUID {
         focusedTitleItemID = nil
-        if let focusedItemID {
-            let newID = store.addChild(to: focusedItemID)
-            editingItemID = newID
+        let newID = if let focusedItemID {
+            store.addChild(to: focusedItemID)
         } else {
-            let newID = store.addRoot()
-            editingItemID = newID
+            store.addRoot()
         }
+        editingItemID = newID
+        return newID
     }
 
     private func navigate(to id: UUID, editingItemID: UUID? = nil) {
@@ -756,31 +847,36 @@ struct PhoneTasksView: View {
 
     var body: some View {
         NavigationStack(path: $projectPath) {
-            List {
-                Section {
-                    if items.isEmpty {
-                        ContentUnavailableView(
-                            "No Tasks",
-                            systemImage: "checklist",
-                            description: Text("Tap + to add a task.")
-                        )
-                        .listRowBackground(Color.clear)
-                    } else if groupsByProject {
-                        ForEach(projectSections) { section in
-                            projectRow(section)
-                        }
-                    } else {
-                        ForEach(items) { item in
-                            taskRow(item, showsProjectTitle: true)
+            ScrollViewReader { scrollProxy in
+                List {
+                    Section {
+                        if items.isEmpty {
+                            ContentUnavailableView(
+                                "No Tasks",
+                                systemImage: "checklist",
+                                description: Text("Tap + to add a task.")
+                            )
+                            .listRowBackground(Color.clear)
+                        } else if groupsByProject {
+                            ForEach(projectSections) { section in
+                                projectRow(section)
+                            }
+                        } else {
+                            ForEach(items) { item in
+                                taskRow(item, showsProjectTitle: true)
+                            }
                         }
                     }
-
-                    addTaskRow(for: nil)
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .background(Color.black)
+                .floatingAddButton(accessibilityLabel: "Add Task") {
+                    if let newID = addTask(in: nil) {
+                        scrollTo(newID, with: scrollProxy)
+                    }
                 }
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .background(Color.black)
             .navigationTitle("Tasks")
             .navigationDestination(for: String.self) { sectionID in
                 projectDetail(sectionID)
@@ -832,19 +928,16 @@ struct PhoneTasksView: View {
 
     /// Adds a task. Inside a TODO project it goes into that TODO node; inside a `~` project it becomes
     /// an Inbox-tagged child of the project note; otherwise it goes into the Inbox bucket.
-    private func addTaskRow(for section: ProjectSection?) -> some View {
-        Button {
-            addTask(in: section)
-        } label: {
-            Label("Add Task", systemImage: "plus.circle.fill")
-                .font(.body.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+    private func scrollTo(_ id: UUID, with scrollProxy: ScrollViewProxy) {
+        DispatchQueue.main.async {
+            withAnimation {
+                scrollProxy.scrollTo(id, anchor: .bottom)
+            }
         }
-        .buttonStyle(.plain)
-        .containedListRow()
     }
 
-    private func addTask(in section: ProjectSection?) {
+    @discardableResult
+    private func addTask(in section: ProjectSection?) -> UUID? {
         let newID: UUID
         if let section, let projectID = section.projectID {
             newID = store.addChild(to: projectID)
@@ -852,7 +945,7 @@ struct PhoneTasksView: View {
                 store.addTag("i", to: newID)
             }
         } else {
-            guard let bucketID = store.taskBucketID(filteredBy: "i") else { return }
+            guard let bucketID = store.taskBucketID(filteredBy: "i") else { return nil }
             newID = store.addChild(to: bucketID)
             selectedProjectFilter = .all
             if section == nil, groupsByProject {
@@ -860,6 +953,7 @@ struct PhoneTasksView: View {
             }
         }
         editingItemID = newID
+        return newID
     }
 
     private func reconcileTaskUIState() {
@@ -912,17 +1006,29 @@ struct PhoneTasksView: View {
     @ViewBuilder
     private func projectDetail(_ sectionID: String) -> some View {
         let section = projectSections.first { $0.id == sectionID }
-        List {
-            if let section {
-                ForEach(section.items) { item in
-                    taskRow(item, showsProjectTitle: false)
+        ScrollViewReader { scrollProxy in
+            List {
+                if let section {
+                    ForEach(section.items) { item in
+                        taskRow(item, showsProjectTitle: false)
+                    }
                 }
             }
-            addTaskRow(for: section)
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(Color.black)
+            .floatingAddButton(accessibilityLabel: "Add Task") {
+                if let newID = addTask(in: section) {
+                    scrollTo(newID, with: scrollProxy)
+                }
+            }
+            .onAppear {
+                if let editingItemID {
+                    scrollTo(editingItemID, with: scrollProxy)
+                }
+            }
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .background(Color.black)
+        .interactivePopGestureEnabled()
         .navigationTitle(section?.title ?? "Project")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -951,7 +1057,7 @@ struct PhoneTasksView: View {
         // TODO items open themselves like regular outline nodes; other tasks open their parent.
         let openID = item.isFromTodoNode ? item.id : (item.parentID ?? item.id)
 
-        return HStack(alignment: .top, spacing: 8) {
+        return HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 ReturnSubmittingTextView(
                     text: title,
@@ -968,7 +1074,6 @@ struct PhoneTasksView: View {
                         submitTaskRow(item)
                     }
                 )
-                .frame(minHeight: 44)
                 .strikethrough(isComplete)
 
                 if showsProjectTitle, let project = item.projectTitle {
