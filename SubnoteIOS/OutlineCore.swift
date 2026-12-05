@@ -247,6 +247,7 @@ final class OutlineStore: ObservableObject {
     @Published private(set) var canRedo = false
 
     let isUsingICloud: Bool
+    let syncMonitor: SyncStatusMonitor
 
     private let fileManager = FileManager.default
     private let storageURL: URL
@@ -273,6 +274,7 @@ final class OutlineStore: ObservableObject {
         let location = Self.makeStorageURL()
         storageURL = location.url
         isUsingICloud = location.isUsingICloud
+        syncMonitor = SyncStatusMonitor(url: location.url)
         isLoadingItems = true
         load()
         let repairedTaskBuckets = ensureTaskBuckets()
@@ -691,6 +693,7 @@ final class OutlineStore: ObservableObject {
         if repairedTaskBuckets {
             scheduleSave()
         }
+        syncMonitor.refresh()
     }
 
     func flushSave() {
@@ -828,12 +831,15 @@ final class OutlineStore: ObservableObject {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(items)
             try data.write(to: storageURL, options: [.atomic])
+            syncMonitor.noteSaved()
         } catch {
+            syncMonitor.noteSaveFailed(error)
             assertionFailure("Unable to save outline: \(error.localizedDescription)")
         }
     }
 
     private func scheduleSave() {
+        syncMonitor.noteLocalChange()
         pendingSaveTask?.cancel()
         pendingSaveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(450))

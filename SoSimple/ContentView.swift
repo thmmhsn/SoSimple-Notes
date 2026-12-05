@@ -747,6 +747,7 @@ final class OutlineStore: ObservableObject {
         }
     }
 
+    let syncMonitor: SyncStatusMonitor
     private let fileManager = FileManager.default
     private let storageURL: URL
     private var itemSummaries: [UUID: OutlineItemSummary] = [:]
@@ -765,6 +766,7 @@ final class OutlineStore: ObservableObject {
 
     init() {
         storageURL = Self.makeStorageURL()
+        syncMonitor = SyncStatusMonitor(url: storageURL)
         isLoadingItems = true
         load()
         ensureTaskBuckets()
@@ -1337,12 +1339,15 @@ final class OutlineStore: ObservableObject {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(items)
             try data.write(to: storageURL, options: [.atomic])
+            syncMonitor.noteSaved()
         } catch {
+            syncMonitor.noteSaveFailed(error)
             assertionFailure("Unable to save outline: \(error.localizedDescription)")
         }
     }
 
     private func scheduleSave() {
+        syncMonitor.noteLocalChange()
         pendingSaveWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
             self?.save()
@@ -2782,6 +2787,9 @@ struct WorkspaceView: View {
                 )
             }
             .help(isSplitViewEnabled ? "Close Split View" : "Open Split View")
+
+            SyncStatusIndicator(monitor: store.syncMonitor)
+                .padding(.horizontal, 6)
         }
     }
 }

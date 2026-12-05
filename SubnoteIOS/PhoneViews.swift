@@ -217,6 +217,24 @@ private struct ReturnSubmittingTextView: UIViewRepresentable {
     }
 }
 
+struct PhoneSyncStatusMenu: View {
+    @ObservedObject var monitor: SyncStatusMonitor
+    let onReload: () -> Void
+
+    var body: some View {
+        Menu {
+            Section(monitor.status.title) {
+                Text(monitor.status.detail)
+            }
+            Button(action: onReload) {
+                Label("Reload iCloud Data", systemImage: "arrow.clockwise")
+            }
+        } label: {
+            SyncStatusIndicator(monitor: monitor, showsTitle: false)
+        }
+    }
+}
+
 struct PhoneOutlineView: View {
     @ObservedObject var store: OutlineStore
     @Binding var navigationPath: [PhoneNotesRoute]
@@ -361,7 +379,10 @@ struct PhoneOutlineView: View {
                 .disabled(!store.canRedo)
                 .accessibilityLabel("Redo")
             }
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                PhoneSyncStatusMenu(monitor: store.syncMonitor) {
+                    store.loadExternalChanges()
+                }
                 Button {
                     isSearchPresented = true
                 } label: {
