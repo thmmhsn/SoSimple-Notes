@@ -427,23 +427,77 @@ private struct SidebarCacheSignature: Equatable {
     let projectTitle: String?
 }
 
-private struct CodexNodeEditPayload: Codable {
-    let instruction: String
-    let path: [String]
-    let node: OutlineItem
+/// Compact, id-free view of a note sent to the local model. Existing notes carry a
+/// short `ref` ("n1", "n2", …) so the model never has to copy UUIDs.
+private struct AIEditRequestNode: Codable {
+    let ref: String
+    let title: String
+    let done: Bool
+    let tags: [String]
+    let children: [AIEditRequestNode]
 }
 
-private struct CodexLaunchCommand {
-    let executableURL: URL
-    let argumentsPrefix: [String]
-    let binDirectoryURL: URL
+/// Node shape the model returns. Every field is optional so partial answers from a
+/// small model still decode; missing fields fall back to the original note.
+private struct AIEditResponseNode: Decodable {
+    var ref: String?
+    var title: String?
+    var done: Bool?
+    var tags: [String]?
+    var children: [AIEditResponseNode]?
+
+    private enum CodingKeys: String, CodingKey {
+        case ref, title, done, isComplete, tags, children
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ref = try? container.decodeIfPresent(String.self, forKey: .ref)
+        title = try? container.decodeIfPresent(String.self, forKey: .title)
+        done = (try? container.decodeIfPresent(Bool.self, forKey: .done))
+            ?? (try? container.decodeIfPresent(Bool.self, forKey: .isComplete))
+        tags = try? container.decodeIfPresent([String].self, forKey: .tags)
+        children = try? container.decodeIfPresent([AIEditResponseNode].self, forKey: .children)
+    }
 }
 
-private enum CodexNodeEditError: LocalizedError {
+private struct OllamaChatRequest: Encodable {
+    struct Message: Encodable {
+        let role: String
+        let content: String
+    }
+
+    struct Options: Encodable {
+        let temperature: Double
+        let num_ctx: Int
+    }
+
+    let model: String
+    let messages: [Message]
+    let stream: Bool
+    let format: String
+    let think: Bool
+    let options: Options
+}
+
+private struct OllamaChatResponse: Decodable {
+    struct Message: Decodable {
+        let content: String
+    }
+
+    let message: Message?
+    let error: String?
+}
+
+private struct OllamaErrorResponse: Decodable {
+    let error: String
+}
+
+private enum AINodeEditError: LocalizedError {
     case emptyInstruction
     case missingNode
-    case executableNotFound
-    case launchFailed(String)
+    case ollamaUnavailable
+    case modelMissing(String)
     case failed(String)
     case invalidResponse
 
@@ -453,217 +507,220 @@ private enum CodexNodeEditError: LocalizedError {
             return "Type an edit instruction first."
         case .missingNode:
             return "Select or focus a note before editing with AI."
-        case .executableNotFound:
-            return "Could not find the Codex CLI. Install Codex or add it to a standard shell path."
-        case .launchFailed(let message):
-            return "Could not start Codex: \(message)"
+        case .ollamaUnavailable:
+            return "Could not reach Ollama at \(OllamaNodeEditor.baseURL.absoluteString). Install it (brew install ollama) and start it with `ollama serve`."
+        case .modelMissing(let model):
+            return "The model \(model) is not installed. Run `ollama pull \(model)` and try again."
         case .failed(let message):
-            return message.isEmpty ? "Codex could not edit this note." : message
+            return message.isEmpty ? "The local model could not edit this note." : message
         case .invalidResponse:
-            return "Codex returned an invalid edit."
+            return "The local model returned an invalid edit. Try rephrasing the request."
         }
     }
 }
 
-private enum CodexNodeEditor {
+/// Edits a focused note directly with a local Ollama model (qwen3.5:9b by default).
+/// Override with the `OllamaModel` / `OllamaHost` user defaults or the
+/// `SUBNOTE_OLLAMA_MODEL` / `OLLAMA_HOST` environment variables.
+private enum OllamaNodeEditor {
+    static let defaultModel = "qwen3.5:9b"
+
+    static var model: String {
+        let environment = ProcessInfo.processInfo.environment
+        if let value = UserDefaults.standard.string(forKey: "OllamaModel"), !value.isEmpty { return value }
+        if let value = environment["SUBNOTE_OLLAMA_MODEL"], !value.isEmpty { return value }
+        return defaultModel
+    }
+
+    static var baseURL: URL {
+        let environment = ProcessInfo.processInfo.environment
+        let rawHost = UserDefaults.standard.string(forKey: "OllamaHost").flatMap { $0.isEmpty ? nil : $0 }
+            ?? environment["OLLAMA_HOST"].flatMap { $0.isEmpty ? nil : $0 }
+            ?? "http://127.0.0.1:11434"
+        let host = rawHost.contains("://") ? rawHost : "http://\(rawHost)"
+        return URL(string: host) ?? URL(string: "http://127.0.0.1:11434")!
+    }
+
+    private static let systemPrompt = """
+    You are Subnote's note editor. You edit one note and its nested subnotes.
+
+    You receive JSON with:
+    - instruction: what the user wants changed.
+    - path: breadcrumb titles from Home to the note (context only).
+    - node: the note. "title" is its text, "done" marks a completed task, "tags" are its tags, "children" are its subnotes. Each existing note has a "ref" id.
+
+    Words like "this", "it", "the note", "these tasks" or "this list" refer to node and its children.
+
+    Apply the instruction directly and return the full edited node as JSON with exactly this shape:
+    {"ref": "n1", "title": "...", "done": false, "tags": [], "children": [ ...same shape... ]}
+
+    Rules:
+    - Keep the "ref" of every existing note you keep, even if you move or rename it.
+    - New notes use "ref": null.
+    - Drop a note from children to delete it.
+    - Keep titles, done and tags unchanged unless the instruction asks to change them.
+    - Make only the change that was asked for.
+    - Return only the JSON object. No Markdown, no explanation.
+    """
+
     static func edit(node: OutlineItem, path: [String], instruction: String) async throws -> OutlineItem {
         let trimmedInstruction = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedInstruction.isEmpty else { throw CodexNodeEditError.emptyInstruction }
+        guard !trimmedInstruction.isEmpty else { throw AINodeEditError.emptyInstruction }
 
-        let payload = CodexNodeEditPayload(instruction: trimmedInstruction, path: path, node: node)
+        var originalsByRef: [String: OutlineItem] = [:]
+        var nextRef = 1
+        func makeRequestNode(_ item: OutlineItem) -> AIEditRequestNode {
+            let ref = "n\(nextRef)"
+            nextRef += 1
+            originalsByRef[ref] = item
+            return AIEditRequestNode(
+                ref: ref,
+                title: item.title,
+                done: item.isComplete,
+                tags: item.tags,
+                children: item.children.map(makeRequestNode)
+            )
+        }
+        let requestNode = makeRequestNode(node)
+
+        struct UserPayload: Encodable {
+            let instruction: String
+            let path: [String]
+            let node: AIEditRequestNode
+        }
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let payloadData = try encoder.encode(payload)
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let payloadData = try encoder.encode(UserPayload(instruction: trimmedInstruction, path: path, node: requestNode))
         guard let payloadJSON = String(data: payloadData, encoding: .utf8) else {
-            throw CodexNodeEditError.invalidResponse
+            throw AINodeEditError.invalidResponse
         }
 
-        let prompt = """
-        You are Subnote's focused-note editor.
-
-        The JSON payload below contains:
-        - instruction: the user's edit request.
-        - path: breadcrumb titles from Home to the currently focused note.
-        - node: the currently focused note. Its title is the note text. Its children are nested subnotes/tasks.
-
-        Edit only this focused note subtree. Treat all references like "this", "it", "the note", "current note", "these tasks", and "this list" as referring to node and its children.
-
-        Do simple edits directly:
-        - Rename/rewrite/summarize/change wording: update node.title.
-        - Add checklist/items/subnotes: add OutlineItem entries to node.children.
-        - Remove/complete/reorder/organize items: edit node.children as requested.
-        - If the user asks for a small obvious change, make only that change.
-
-        Preserve the exact JSON shape of OutlineItem:
-        {
-          "id": UUID string,
-          "title": String,
-          "isExpanded": Bool,
-          "isComplete": Bool,
-          "tags": [String],
-          "children": [OutlineItem]
-        }
-
-        Preserve existing ids for any existing note that remains. New children may use fresh UUID strings. Keep tags, isExpanded, and isComplete unless the user asks to change them. Do not edit anything outside node.
-
-        Return only the edited node as raw JSON. No Markdown. No explanation. No code fence.
-
-        Payload:
-        \(payloadJSON)
-        """
-
-        return try await runCodex(with: prompt, originalID: node.id)
+        let content = try await chat(userMessage: payloadJSON)
+        let responseNode = try decodeResponseNode(from: content)
+        return rebuild(responseNode, root: node, rootRef: requestNode.ref, originalsByRef: originalsByRef)
     }
 
-    private static func runCodex(with prompt: String, originalID: UUID) async throws -> OutlineItem {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    let codexCommand = try codexLaunchCommand()
-                    let process = Process()
-                    process.executableURL = codexCommand.executableURL
-                    process.arguments = codexCommand.argumentsPrefix + [
-                        "exec",
-                        "--skip-git-repo-check",
-                        "--ephemeral",
-                        "--sandbox",
-                        "read-only",
-                        "-"
-                    ]
-                    process.environment = codexEnvironment(for: codexCommand.binDirectoryURL)
+    private static func chat(userMessage: String) async throws -> String {
+        let model = model
+        let body = OllamaChatRequest(
+            model: model,
+            messages: [
+                .init(role: "system", content: systemPrompt),
+                .init(role: "user", content: userMessage)
+            ],
+            stream: false,
+            format: "json",
+            think: false,
+            options: .init(temperature: 0.2, num_ctx: 16384)
+        )
 
-                    let inputPipe = Pipe()
-                    let outputPipe = Pipe()
-                    let errorPipe = Pipe()
-                    process.standardInput = inputPipe
-                    process.standardOutput = outputPipe
-                    process.standardError = errorPipe
+        var request = URLRequest(url: baseURL.appendingPathComponent("api/chat"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 300
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
 
-                    try process.run()
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch let error as URLError where [.cannotConnectToHost, .cannotFindHost, .networkConnectionLost, .notConnectedToInternet].contains(error.code) {
+            throw AINodeEditError.ollamaUnavailable
+        } catch let error as URLError where error.code == .timedOut {
+            throw AINodeEditError.failed("The local model took too long to respond.")
+        } catch {
+            throw AINodeEditError.failed(error.localizedDescription)
+        }
 
-                    if let data = prompt.data(using: .utf8) {
-                        inputPipe.fileHandleForWriting.write(data)
-                    }
-                    inputPipe.fileHandleForWriting.closeFile()
-
-                    process.waitUntilExit()
-
-                    let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
-                    let output = String(data: outputData, encoding: .utf8) ?? ""
-                    let errorOutput = String(data: errorData, encoding: .utf8) ?? ""
-
-                    guard process.terminationStatus == 0 else {
-                        throw CodexNodeEditError.failed(errorOutput.trimmingCharacters(in: .whitespacesAndNewlines))
-                    }
-
-                    let editedNode = try decodeEditedNode(from: output, originalID: originalID)
-                    continuation.resume(returning: editedNode)
-                } catch let error as CodexNodeEditError {
-                    continuation.resume(throwing: error)
-                } catch {
-                    continuation.resume(throwing: CodexNodeEditError.launchFailed(error.localizedDescription))
-                }
+        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 200
+        guard (200..<300).contains(statusCode) else {
+            let message = (try? JSONDecoder().decode(OllamaErrorResponse.self, from: data).error)
+                ?? String(data: data, encoding: .utf8)
+                ?? ""
+            if statusCode == 404 || message.localizedCaseInsensitiveContains("not found") {
+                throw AINodeEditError.modelMissing(model)
             }
+            throw AINodeEditError.failed(message.trimmingCharacters(in: .whitespacesAndNewlines))
         }
+
+        guard let decoded = try? JSONDecoder().decode(OllamaChatResponse.self, from: data) else {
+            throw AINodeEditError.invalidResponse
+        }
+        if let error = decoded.error, !error.isEmpty {
+            throw AINodeEditError.failed(error)
+        }
+        guard let content = decoded.message?.content else {
+            throw AINodeEditError.invalidResponse
+        }
+        return content
     }
 
-    private static func codexLaunchCommand() throws -> CodexLaunchCommand {
-        let fileManager = FileManager.default
-        let homeURL = userHomeDirectoryURL()
-
-        let bundledNVMNodeURL = homeURL.appendingPathComponent(".nvm/versions/node/v22.19.0/bin/node")
-        let bundledNVMCodexScriptURL = homeURL.appendingPathComponent(".nvm/versions/node/v22.19.0/lib/node_modules/@openai/codex/bin/codex.js")
-        if homeURL.path == "/Users/thameem" {
-            return CodexLaunchCommand(
-                executableURL: bundledNVMNodeURL,
-                argumentsPrefix: [bundledNVMCodexScriptURL.path],
-                binDirectoryURL: bundledNVMNodeURL.deletingLastPathComponent()
-            )
+    private static func decodeResponseNode(from output: String) throws -> AIEditResponseNode {
+        var text = output
+        // Strip any reasoning block a thinking model may still emit inline.
+        if let thinkEnd = text.range(of: "</think>") {
+            text = String(text[thinkEnd.upperBound...])
         }
-
-        let environmentPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
-        let pathCandidates = environmentPath
-            .split(separator: ":")
-            .map { URL(fileURLWithPath: String($0)).appendingPathComponent("codex") }
-
-        let fixedCandidates = [
-            homeURL.appendingPathComponent(".nvm/versions/node/v22.19.0/bin/codex"),
-            homeURL.appendingPathComponent(".nvm/versions/node/v22.19.0/lib/node_modules/@openai/codex/bin/codex.js"),
-            homeURL.appendingPathComponent(".npm-global/bin/codex"),
-            homeURL.appendingPathComponent(".local/bin/codex"),
-            URL(fileURLWithPath: "/opt/homebrew/bin/codex"),
-            URL(fileURLWithPath: "/usr/local/bin/codex")
-        ]
-
-        if let url = (pathCandidates + fixedCandidates).first(where: { fileManager.isExecutableFile(atPath: $0.path) }) {
-            return CodexLaunchCommand(
-                executableURL: url,
-                argumentsPrefix: [],
-                binDirectoryURL: url.deletingLastPathComponent()
-            )
-        }
-
-        let nvmVersionsURL = homeURL.appendingPathComponent(".nvm/versions/node")
-        if let versionURLs = try? fileManager.contentsOfDirectory(
-            at: nvmVersionsURL,
-            includingPropertiesForKeys: nil
-        ) {
-            let nvmCandidates = versionURLs
-                .map { $0.appendingPathComponent("bin/codex") }
-                .sorted { $0.path.localizedStandardCompare($1.path) == .orderedDescending }
-            if let url = nvmCandidates.first(where: { fileManager.isExecutableFile(atPath: $0.path) }) {
-                return CodexLaunchCommand(
-                    executableURL: url,
-                    argumentsPrefix: [],
-                    binDirectoryURL: url.deletingLastPathComponent()
-                )
-            }
-        }
-
-        throw CodexNodeEditError.executableNotFound
-    }
-
-    private static func codexEnvironment(for codexBinURL: URL) -> [String: String] {
-        var environment = ProcessInfo.processInfo.environment
-        let codexBinPath = codexBinURL.path
-        let homePath = userHomeDirectoryURL().path
-        let defaultPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        let currentPath = environment["PATH"] ?? defaultPath
-        if !currentPath.split(separator: ":").contains(where: { String($0) == codexBinPath }) {
-            environment["PATH"] = "\(codexBinPath):\(currentPath):\(defaultPath)"
-        }
-        environment["HOME"] = homePath
-        environment["CODEX_HOME"] = homePath + "/.codex"
-        return environment
-    }
-
-    private static func userHomeDirectoryURL() -> URL {
-        if let passwordRecord = getpwuid(getuid()), let home = passwordRecord.pointee.pw_dir {
-            return URL(fileURLWithPath: String(cString: home), isDirectory: true)
-        }
-        return URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-    }
-
-    private static func decodeEditedNode(from output: String, originalID: UUID) throws -> OutlineItem {
-        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
-        let jsonText: String
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if
-            let start = trimmed.firstIndex(of: "{"),
-            let end = trimmed.lastIndex(of: "}"),
+            let start = text.firstIndex(of: "{"),
+            let end = text.lastIndex(of: "}"),
             start <= end {
-            jsonText = String(trimmed[start...end])
-        } else {
-            jsonText = trimmed
+            text = String(text[start...end])
         }
 
-        guard let data = jsonText.data(using: .utf8) else {
-            throw CodexNodeEditError.invalidResponse
+        guard
+            let data = text.data(using: .utf8),
+            var node = try? JSONDecoder().decode(AIEditResponseNode.self, from: data)
+        else {
+            throw AINodeEditError.invalidResponse
         }
 
-        var editedNode = try JSONDecoder().decode(OutlineItem.self, from: data)
-        editedNode.id = originalID
-        return editedNode
+        // Some models wrap the result, e.g. {"node": {...}}.
+        if node.title == nil, node.children == nil,
+           let wrapper = try? JSONDecoder().decode([String: AIEditResponseNode].self, from: data),
+           let inner = wrapper["node"] ?? wrapper.values.first {
+            node = inner
+        }
+        guard node.title != nil || node.children != nil else {
+            throw AINodeEditError.invalidResponse
+        }
+        return node
+    }
+
+    /// Maps the model's answer back onto real notes: known refs keep their id and
+    /// expansion state; unknown or missing refs become new notes. The root always keeps
+    /// the focused note's id. A ref is reused at most once so duplicates can't clash.
+    private static func rebuild(
+        _ response: AIEditResponseNode,
+        root: OutlineItem,
+        rootRef: String,
+        originalsByRef: [String: OutlineItem]
+    ) -> OutlineItem {
+        var usedRefs: Set<String> = [rootRef]
+
+        func build(_ response: AIEditResponseNode, fallback: OutlineItem?) -> OutlineItem {
+            let original: OutlineItem? = fallback ?? response.ref.flatMap { ref in
+                guard !usedRefs.contains(ref), let item = originalsByRef[ref] else { return nil }
+                usedRefs.insert(ref)
+                return item
+            }
+
+            let children = response.children.map { $0.map { build($0, fallback: nil) } }
+                ?? original?.children
+                ?? []
+
+            return OutlineItem(
+                id: original?.id ?? UUID(),
+                title: response.title ?? original?.title ?? "",
+                isExpanded: original?.isExpanded ?? true,
+                isComplete: response.done ?? original?.isComplete ?? false,
+                tags: response.tags ?? original?.tags ?? [],
+                children: children
+            )
+        }
+
+        return build(response, fallback: root)
     }
 }
 
@@ -2575,7 +2632,7 @@ struct WorkspaceView: View {
             }
 
             if isAIEditorPresented {
-                CodexEditView(
+                AIEditView(
                     store: store,
                     targetItemID: activeAIItemID,
                     instruction: $aiEditInstruction,
@@ -2675,7 +2732,7 @@ struct PendingAIEdit: Identifiable {
     let editedNode: OutlineItem
 }
 
-struct CodexEditView: View {
+struct AIEditView: View {
     @ObservedObject var store: OutlineStore
     let targetItemID: UUID?
     @Binding var instruction: String
@@ -2734,7 +2791,7 @@ struct CodexEditView: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 24)
 
-            TextField("Ask Codex to edit this note", text: $instruction)
+            TextField("Ask the local AI to edit this note", text: $instruction)
                 .textFieldStyle(.plain)
                 .font(.system(size: 22, weight: .regular))
                 .focused($isPromptFocused)
@@ -2771,11 +2828,11 @@ struct CodexEditView: View {
         Task {
             do {
                 guard let targetItemID, let node = store.item(for: targetItemID) else {
-                    throw CodexNodeEditError.missingNode
+                    throw AINodeEditError.missingNode
                 }
 
                 let path = store.path(for: targetItemID)
-                let editedNode = try await CodexNodeEditor.edit(
+                let editedNode = try await OllamaNodeEditor.edit(
                     node: node,
                     path: path,
                     instruction: instruction
@@ -2884,7 +2941,7 @@ struct AIEditDiffSheet: View {
                 ContentUnavailableView(
                     "No Changes Proposed",
                     systemImage: "checkmark.circle",
-                    description: Text("Codex returned the note without changing it.")
+                    description: Text("The AI returned the note without changing it.")
                 )
             }
         }
@@ -2934,7 +2991,7 @@ struct AIEditDiffSheet: View {
             using: proposal.editedNode,
             actionName: "Edit with AI"
         ) else {
-            applyErrorMessage = CodexNodeEditError.missingNode.errorDescription
+            applyErrorMessage = AINodeEditError.missingNode.errorDescription
             return
         }
 
