@@ -4473,6 +4473,18 @@ struct OutlineTextField: NSViewRepresentable {
 
     func updateNSView(_ textView: KeyHandlingTextView, context: Context) {
         context.coordinator.parent = self
+
+        // Mutating the text, attributes, or text container while NSTextView runs its
+        // mouse-tracking loop invalidates layout it is still using and crashes AppKit.
+        // Replay the latest update once the click has finished instead.
+        if textView.isTrackingMouse {
+            textView.pendingUpdate = { [weak textView] in
+                guard let textView else { return }
+                updateNSView(textView, context: context)
+            }
+            return
+        }
+
         textView.paneID = paneID
         textView.representedItemID = id
 
@@ -4519,6 +4531,12 @@ struct OutlineTextField: NSViewRepresentable {
               let textContainer = textView.textContainer,
               let layoutManager = textView.layoutManager
         else { return nil }
+
+        // Don't resize the text container while a click is being tracked; keep the
+        // current size until the tracking loop ends and the pending update runs.
+        if textView.isTrackingMouse {
+            return CGSize(width: width, height: max(34, textView.frame.height))
+        }
 
         let measuringSize = NSSize(width: width, height: .greatestFiniteMagnitude)
         if textContainer.containerSize != measuringSize {
@@ -4708,6 +4726,15 @@ struct FocusedTitleTextField: NSViewRepresentable {
 
     func updateNSView(_ textView: KeyHandlingTextView, context: Context) {
         context.coordinator.parent = self
+
+        if textView.isTrackingMouse {
+            textView.pendingUpdate = { [weak textView] in
+                guard let textView else { return }
+                updateNSView(textView, context: context)
+            }
+            return
+        }
+
         textView.paneID = paneID
 
         if textView.string != text {
@@ -4893,7 +4920,10 @@ final class KeyHandlingTextView: NSTextView {
     var onCommandSelect: (() -> Void)?
     var onBeginEditing: (() -> Void)?
     var onDidBecomeFirstResponder: (() -> Void)?
-    private var isTrackingMouse = false
+    /// True while AppKit's nested mouse-tracking loop (inside `super.mouseDown`) runs.
+    private(set) var isTrackingMouse = false
+    /// SwiftUI update deferred because it arrived during mouse tracking.
+    var pendingUpdate: (() -> Void)?
     private var hasPendingFirstResponderNotification = false
 
     override func becomeFirstResponder() -> Bool {
@@ -4943,20 +4973,33 @@ final class KeyHandlingTextView: NSTextView {
             return
         }
 
-        onBeginEditing?()
-
         // ⌥-click zooms into the row.
         if event.modifierFlags.contains(.option) {
+            onBeginEditing?()
             onOptionFocus?()
             return
         }
 
-        // AppKit runs a nested tracking loop inside super.mouseDown. Rebuilding the
-        // SwiftUI row (and its text layout) during that loop crashes NSTextView, so
-        // any focus notification is held back until the click has finished.
-        isTrackingMouse = true
-        super.mouseDown(with: event)
-        isTrackingMouse = false
+        // AppKit runs a nested tracking loop inside super.mouseDown, and SwiftUI and
+        // main-queue work keep running during it. Changing the row's text layout (or
+        // tearing the row down) in that loop crashes NSTextView, so state changes,
+        // focus notifications, and representable updates are held until the click
+        // has finished. The text system objects are kept alive for the whole loop.
+        let retainedTextStorage = textStorage
+        let retainedLayoutManager = layoutManager
+        let retainedTextContainer = textContainer
+        withExtendedLifetime((self, retainedTextStorage, retainedLayoutManager, retainedTextContainer)) {
+            isTrackingMouse = true
+            super.mouseDown(with: event)
+            isTrackingMouse = false
+        }
+
+        onBeginEditing?()
+
+        if let pendingUpdate {
+            self.pendingUpdate = nil
+            pendingUpdate()
+        }
 
         if hasPendingFirstResponderNotification {
             hasPendingFirstResponderNotification = false
