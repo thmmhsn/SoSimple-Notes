@@ -2005,7 +2005,7 @@ struct ContentView: View {
                 WindowTabConfigurator(title: tabTitle)
             }
         }
-        .background(colorScheme == .dark ? Color(red: 0.08, green: 0.08, blue: 0.09) : Color(nsColor: .textBackgroundColor))
+        .surfaceBackground(.editor)
         .overlay {
             ZStack {
                 SelectionClearMouseMonitor(
@@ -2678,11 +2678,14 @@ struct WorkspaceView: View {
     @State private var isAIEditSubmitting = false
     @State private var aiEditErrorMessage: String?
     @State private var pendingAIEdit: PendingAIEdit?
-    @AppStorage(WindowBackgroundSetting.storageKey) private var windowBackgroundHex = WindowBackgroundSetting.defaultHex
+    @AppStorage(BackgroundSurface.window.storageKey(for: .dark)) private var windowBackgroundDarkHex = BackgroundSurface.window.defaultHex(for: .dark)
+    @AppStorage(BackgroundSurface.window.storageKey(for: .light)) private var windowBackgroundLightHex = BackgroundSurface.window.defaultHex(for: .light)
+    @Environment(\.colorScheme) private var systemColorScheme
 
     /// Appearance for content drawn directly on the window background (Pinned sidebar, controls).
     private var chromeColorScheme: ColorScheme {
-        WindowBackgroundSetting.prefersLightContent(windowBackgroundHex) ? .dark : .light
+        let hex = systemColorScheme == .dark ? windowBackgroundDarkHex : windowBackgroundLightHex
+        return WindowBackgroundSetting.prefersLightContent(hex) ? .dark : .light
     }
 
     var body: some View {
@@ -2696,10 +2699,7 @@ struct WorkspaceView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .ignoresSafeArea(.container, edges: .top)
             }
-            .background(
-                WindowBackgroundSetting.color(from: windowBackgroundHex)
-                    .ignoresSafeArea()
-            )
+            .surfaceBackground(.window, ignoresSafeArea: true)
 
             if isSearchPresented {
                 SpotlightSearchView(
@@ -3760,7 +3760,7 @@ struct TagSidebar: View {
                 .padding(14)
             }
         }
-        .background(colorScheme == .dark ? Color(red: 0.075, green: 0.075, blue: 0.085) : Color(nsColor: .controlBackgroundColor))
+        .surfaceBackground(.tasks)
         .onAppear {
             if selectedTag == nil {
                 selectedTag = "i"

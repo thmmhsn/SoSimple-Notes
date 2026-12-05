@@ -15,6 +15,7 @@ struct SoSimpleApp: App {
 
     init() {
         NSWindow.allowsAutomaticWindowTabbing = true
+        WindowBackgroundSetting.migrateLegacyWindowColorIfNeeded()
     }
 
     var body: some Scene {
