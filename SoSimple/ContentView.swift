@@ -2050,6 +2050,9 @@ struct ContentView: View {
                     onDeleteSelection: {
                         requestDeleteSelection()
                     },
+                    onDeleteRows: {
+                        deleteSelectedOrEditingRows()
+                    },
                     onCopyOutline: {
                         copyCurrentOutlineItems()
                     },
@@ -2407,6 +2410,27 @@ struct ContentView: View {
         guard selectedItemIDs.count > 1 else { return }
         pendingDeleteItemIDs = selectedItemIDs
         isShowingDeleteSelectionConfirmation = true
+    }
+
+    /// ⌘⇧⌫: deletes the selected rows, or the row being edited when nothing is
+    /// selected. Undoable, so no confirmation.
+    private func deleteSelectedOrEditingRows() -> Bool {
+        let ids: Set<UUID>
+        if !selectedItemIDs.isEmpty {
+            ids = selectedItemIDs
+        } else if let editingItemID {
+            ids = [editingItemID]
+        } else {
+            return false
+        }
+
+        let nextEditingID = itemToEditAfterRemoving(ids)
+        store.removeItems(with: ids)
+        selectedItemIDs = []
+        isFocusedTitleEditing = false
+        editingItemID = nextEditingID
+        onAIContextChange(aiContextItemID(preferred: nextEditingID ?? focusedItemID))
+        return true
     }
 
     private func deletePendingSelection() {
@@ -5218,6 +5242,7 @@ struct RowKeyboardMonitor: NSViewRepresentable {
     let onMoveDown: (UUID) -> Void
     let onDeleteIfEmpty: (UUID) -> Bool
     let onDeleteSelection: () -> Void
+    let onDeleteRows: () -> Bool
     let onCopyOutline: () -> Bool
     let onCutOutline: () -> Bool
     let onPasteOutline: () -> Bool
@@ -5237,6 +5262,7 @@ struct RowKeyboardMonitor: NSViewRepresentable {
         view.onMoveDown = onMoveDown
         view.onDeleteIfEmpty = onDeleteIfEmpty
         view.onDeleteSelection = onDeleteSelection
+        view.onDeleteRows = onDeleteRows
         view.onCopyOutline = onCopyOutline
         view.onCutOutline = onCutOutline
         view.onPasteOutline = onPasteOutline
@@ -5251,6 +5277,7 @@ struct RowKeyboardMonitor: NSViewRepresentable {
         var onMoveDown: ((UUID) -> Void)?
         var onDeleteIfEmpty: ((UUID) -> Bool)?
         var onDeleteSelection: (() -> Void)?
+        var onDeleteRows: (() -> Bool)?
         var onCopyOutline: (() -> Bool)?
         var onCutOutline: (() -> Bool)?
         var onPasteOutline: (() -> Bool)?
@@ -5308,6 +5335,19 @@ struct RowKeyboardMonitor: NSViewRepresentable {
 
                     if shortcutFlags == [.command, .shift], !self.selectedItemIDs.isEmpty {
                         return self.onCopyOutline?() == true ? nil : event
+                    }
+                }
+
+                // ⌘⇧⌫ deletes the selected rows, or the row being edited in this pane.
+                if shortcutFlags == [.command, .shift], event.keyCode == 51 || event.keyCode == 117 {
+                    if !self.selectedItemIDs.isEmpty {
+                        return self.onDeleteRows?() == true ? nil : event
+                    }
+                    if let firstResponder = self.window?.firstResponder as? KeyHandlingTextView,
+                       firstResponder.paneID == self.paneID,
+                       let editingItemID = self.editingItemID,
+                       firstResponder.representedItemID == editingItemID {
+                        return self.onDeleteRows?() == true ? nil : event
                     }
                 }
 
