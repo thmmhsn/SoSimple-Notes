@@ -1963,6 +1963,7 @@ struct ContentView: View {
     let updatesWindowTitle: Bool
     let hidesCompletedItems: Bool
     let onAIContextChange: (UUID?) -> Void
+    let onActivate: () -> Void
     @Binding private var focusRequest: UUID?
     @State private var paneID = UUID()
     @State private var editingItemID: UUID?
@@ -1988,13 +1989,15 @@ struct ContentView: View {
         updatesWindowTitle: Bool = true,
         focusRequest: Binding<UUID?> = .constant(nil),
         hidesCompletedItems: Bool = false,
-        onAIContextChange: @escaping (UUID?) -> Void = { _ in }
+        onAIContextChange: @escaping (UUID?) -> Void = { _ in },
+        onActivate: @escaping () -> Void = {}
     ) {
         self.store = store
         self.minimumWidth = minimumWidth
         self.updatesWindowTitle = updatesWindowTitle
         self.hidesCompletedItems = hidesCompletedItems
         self.onAIContextChange = onAIContextChange
+        self.onActivate = onActivate
         self._focusRequest = focusRequest
     }
 
@@ -2016,6 +2019,9 @@ struct ContentView: View {
                     }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                PaneActivationMouseMonitor(onMouseDown: onActivate)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 RowKeyboardMonitor(
                     paneID: paneID,
@@ -2677,6 +2683,9 @@ struct WorkspaceView: View {
     @AppStorage("subnote.hideDone.global") private var hidesCompletedGlobally = false
     @State private var selectedSidebarTag: String?
     @State private var mainFocusRequest: UUID?
+    @State private var secondaryFocusRequest: UUID?
+    /// Which split-view pane the user last worked in; pinned notes open there.
+    @State private var isSecondaryPaneActive = false
     @State private var activeAIItemID: UUID?
     @State private var aiEditInstruction = ""
     @State private var isAIEditSubmitting = false
@@ -2744,6 +2753,7 @@ struct WorkspaceView: View {
                 },
                 onToggleSplitView: {
                     isSplitViewEnabled.toggle()
+                    isSecondaryPaneActive = false
                 },
                 onTogglePinnedSidebar: {
                     isPinnedSidebarEnabled.toggle()
@@ -2779,7 +2789,11 @@ struct WorkspaceView: View {
                         store: store,
                         hidesCompletedItems: hidesCompletedGlobally,
                         onOpenItem: { id in
-                            mainFocusRequest = id
+                            if isSplitViewEnabled && isSecondaryPaneActive {
+                                secondaryFocusRequest = id
+                            } else {
+                                mainFocusRequest = id
+                            }
                         }
                     )
                 }
@@ -2831,15 +2845,22 @@ struct WorkspaceView: View {
                     hidesCompletedItems: hidesCompletedGlobally,
                     onAIContextChange: { id in
                         activeAIItemID = id
+                    },
+                    onActivate: {
+                        if isSecondaryPaneActive { isSecondaryPaneActive = false }
                     }
                 )
                 ContentView(
                     store: store,
                     minimumWidth: 320,
                     updatesWindowTitle: false,
+                    focusRequest: $secondaryFocusRequest,
                     hidesCompletedItems: hidesCompletedGlobally,
                     onAIContextChange: { id in
                         activeAIItemID = id
+                    },
+                    onActivate: {
+                        if !isSecondaryPaneActive { isSecondaryPaneActive = true }
                     }
                 )
             }
@@ -4846,6 +4867,49 @@ struct SelectionClearMouseMonitor: NSViewRepresentable {
                     self.onMouseDown?()
                 }
 
+                return event
+            }
+        }
+    }
+}
+
+/// Reports any click inside its bounds without intercepting it, so the workspace
+/// can tell which split-view pane the user is working in.
+struct PaneActivationMouseMonitor: NSViewRepresentable {
+    let onMouseDown: () -> Void
+
+    func makeNSView(context: Context) -> MonitorView {
+        let view = MonitorView()
+        view.install()
+        return view
+    }
+
+    func updateNSView(_ view: MonitorView, context: Context) {
+        view.onMouseDown = onMouseDown
+    }
+
+    final class MonitorView: NSView {
+        var onMouseDown: (() -> Void)?
+        private var eventMonitor: Any?
+
+        deinit {
+            if let eventMonitor {
+                NSEvent.removeMonitor(eventMonitor)
+            }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            nil
+        }
+
+        func install() {
+            guard eventMonitor == nil else { return }
+            eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+                guard let self, event.window === self.window else { return event }
+                let point = self.convert(event.locationInWindow, from: nil)
+                if self.bounds.contains(point) {
+                    self.onMouseDown?()
+                }
                 return event
             }
         }
