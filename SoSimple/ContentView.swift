@@ -1964,6 +1964,7 @@ struct ContentView: View {
     let hidesCompletedItems: Bool
     let onAIContextChange: (UUID?) -> Void
     let onActivate: () -> Void
+    let onFocusedItemChange: (UUID?) -> Void
     @Binding private var focusRequest: UUID?
     @State private var paneID = UUID()
     @State private var editingItemID: UUID?
@@ -1990,7 +1991,9 @@ struct ContentView: View {
         focusRequest: Binding<UUID?> = .constant(nil),
         hidesCompletedItems: Bool = false,
         onAIContextChange: @escaping (UUID?) -> Void = { _ in },
-        onActivate: @escaping () -> Void = {}
+        onActivate: @escaping () -> Void = {},
+        initialFocusedItemID: UUID? = nil,
+        onFocusedItemChange: @escaping (UUID?) -> Void = { _ in }
     ) {
         self.store = store
         self.minimumWidth = minimumWidth
@@ -1998,6 +2001,9 @@ struct ContentView: View {
         self.hidesCompletedItems = hidesCompletedItems
         self.onAIContextChange = onAIContextChange
         self.onActivate = onActivate
+        self.onFocusedItemChange = onFocusedItemChange
+        // Restores the zoomed path when the pane is recreated (e.g. split view toggled).
+        self._focusedItemID = State(initialValue: initialFocusedItemID.flatMap { store.item(for: $0) == nil ? nil : $0 })
         self._focusRequest = focusRequest
     }
 
@@ -2081,6 +2087,9 @@ struct ContentView: View {
             guard let requestedID else { return }
             focusItem(requestedID)
             focusRequest = nil
+        }
+        .onChange(of: focusedItemID) { _, id in
+            onFocusedItemChange(id)
         }
         .onAppear {
             initializeCollapsedItemsIfNeeded()
@@ -2686,6 +2695,9 @@ struct WorkspaceView: View {
     @State private var secondaryFocusRequest: UUID?
     /// Which split-view pane the user last worked in; pinned notes open there.
     @State private var isSecondaryPaneActive = false
+    /// Each pane's zoomed note, kept here so it survives the panes being rebuilt when split view toggles.
+    @State private var mainPanePath: UUID?
+    @State private var secondaryPanePath: UUID?
     @State private var activeAIItemID: UUID?
     @State private var aiEditInstruction = ""
     @State private var isAIEditSubmitting = false
@@ -2848,7 +2860,9 @@ struct WorkspaceView: View {
                     },
                     onActivate: {
                         if isSecondaryPaneActive { isSecondaryPaneActive = false }
-                    }
+                    },
+                    initialFocusedItemID: mainPanePath,
+                    onFocusedItemChange: { mainPanePath = $0 }
                 )
                 ContentView(
                     store: store,
@@ -2861,7 +2875,9 @@ struct WorkspaceView: View {
                     },
                     onActivate: {
                         if !isSecondaryPaneActive { isSecondaryPaneActive = true }
-                    }
+                    },
+                    initialFocusedItemID: secondaryPanePath,
+                    onFocusedItemChange: { secondaryPanePath = $0 }
                 )
             }
             .background(WindowTabConfigurator(title: "Split View"))
@@ -2872,7 +2888,9 @@ struct WorkspaceView: View {
                 hidesCompletedItems: hidesCompletedGlobally,
                 onAIContextChange: { id in
                     activeAIItemID = id
-                }
+                },
+                initialFocusedItemID: mainPanePath,
+                onFocusedItemChange: { mainPanePath = $0 }
             )
         }
     }
