@@ -342,12 +342,12 @@ struct DraftsPage: View {
             DraftBulletRow(
                 bullet: bullet,
                 focus: focus,
-                onOpen: { open(focus.opening(bullet.id)) }
+                onSubmit: { isTypingFocused = true }
             )
         }
         typingRow(headers: headers)
         if (drafts.bullets(at: focus) ?? []).isEmpty {
-            Text("Keep talking. Each pause adds a bullet here. Click a bullet's dot to go deeper.")
+            Text("Keep talking. Each pause adds a bullet here.")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
                 .padding(.leading, 42)
@@ -459,15 +459,7 @@ private struct DraftRow: View {
     let onPush: () -> Void
     let onDelete: () -> Void
 
-    @ObservedObject private var drafts = DraftStore.shared
     @State private var isHovering = false
-
-    private var text: Binding<String> {
-        Binding(
-            get: { drafts.draft(draft.id)?.text ?? draft.text },
-            set: { value in drafts.update(draft.id) { $0.text = value } }
-        )
-    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -477,7 +469,7 @@ private struct DraftRow: View {
                         .frame(width: 34, height: 34)
                 } else {
                     DraftBulletDot(hasChildren: !draft.bullets.isEmpty, action: onOpen)
-                        .help("Open to brainstorm bullets under this draft")
+                        .help("Open")
                 }
             }
 
@@ -491,23 +483,12 @@ private struct DraftRow: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
                 } else {
-                    TextField("Empty draft", text: text, axis: .vertical)
-                        .textFieldStyle(.plain)
+                    Text(draft.text.isEmpty ? "Untitled" : draft.text)
                         .font(.system(size: 16))
-                        .lineLimit(1...10)
+                        .foregroundStyle(draft.text.isEmpty ? .secondary : .primary)
+                        .lineLimit(4)
                         .padding(.top, 7)
-                    HStack(spacing: 6) {
-                        DraftPathButton(draft: draft, store: store, headers: headers)
-                        if draft.bulletCount > 0 {
-                            Button(action: onOpen) {
-                                Text(draft.bulletCount == 1 ? "1 bullet" : "\(draft.bulletCount) bullets")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                            .help("Open")
-                        }
-                    }
+                    DraftPathButton(draft: draft, store: store, headers: headers)
                     if let notice = draft.notice {
                         Text(notice)
                             .font(.system(size: 11))
@@ -540,9 +521,10 @@ private struct DraftRow: View {
         .padding(.bottom, 8)
         .padding(.trailing, 8)
         .contentShape(Rectangle())
+        // Clicking the row opens the draft, like opening a note.
+        .onTapGesture { if !draft.isSorting { onOpen() } }
         .onHover { isHovering = $0 }
     }
-
 }
 
 /// Where a draft will go, as a breadcrumb. Click to pick another place.
@@ -625,12 +607,13 @@ struct DraftPathButton: View {
     }
 }
 
-/// One bullet inside an open draft: a dot (click to open it), editable text, and
-/// discard on hover.
+/// One bullet inside an open draft, like an outline row: a dot, editable text, and
+/// delete on hover. Bullets don't nest.
 private struct DraftBulletRow: View {
     let bullet: DraftBullet
     let focus: DraftFocus
-    let onOpen: () -> Void
+    /// Return: move on to the next bullet.
+    let onSubmit: () -> Void
 
     @ObservedObject private var drafts = DraftStore.shared
     @State private var isHovering = false
@@ -646,8 +629,10 @@ private struct DraftBulletRow: View {
                     .padding(.vertical, 7)
                 Spacer()
             } else {
-                DraftBulletDot(hasChildren: !bullet.children.isEmpty, action: onOpen)
-                    .help("Open to add bullets under this one")
+                Image(systemName: "circle.fill")
+                    .font(.system(size: 6))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 34, height: 34)
                 TextField("Empty bullet", text: Binding(
                     get: { bullet.text },
                     set: { drafts.setBulletText(bullet.id, at: focus, to: $0) }
@@ -657,13 +642,7 @@ private struct DraftBulletRow: View {
                 .lineLimit(1...10)
                 .padding(.vertical, 7)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                if bullet.descendantCount > 0 {
-                    Text("\(bullet.descendantCount)")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.tertiary)
-                        .frame(height: 34)
-                        .padding(.trailing, 6)
-                }
+                .onSubmit(onSubmit)
                 Button {
                     drafts.removeBullet(bullet.id, at: focus)
                 } label: {

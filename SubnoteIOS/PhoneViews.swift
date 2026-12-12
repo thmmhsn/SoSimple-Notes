@@ -27,7 +27,7 @@ private struct ContainedPhoneListRow: ViewModifier {
     }
 }
 
-private extension View {
+extension View {
     func containedListRow(isSelected: Bool = false, showsBackground: Bool = true) -> some View {
         modifier(ContainedPhoneListRow(isSelected: isSelected, showsBackground: showsBackground))
     }
@@ -126,7 +126,7 @@ enum PhoneNotesRoute: Hashable {
     }
 }
 
-private struct ReturnSubmittingTextView: UIViewRepresentable {
+struct ReturnSubmittingTextView: UIViewRepresentable {
     @Binding var text: String
     let isFocused: Bool
     var isEditable = true

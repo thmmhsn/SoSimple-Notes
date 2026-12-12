@@ -240,6 +240,27 @@ final class DraftStore: ObservableObject {
         }
     }
 
+    /// An empty draft to type into; it is sorted once it has text.
+    func addDraft() -> UUID {
+        let draft = NoteDraft(text: "", isUnfiled: true)
+        drafts.append(draft)
+        return draft.id
+    }
+
+    /// Inserts a bullet after `siblingID` (at the start when nil).
+    @discardableResult
+    func insertBullet(_ text: String, after siblingID: UUID?, at focus: DraftFocus) -> UUID? {
+        let bullet = DraftBullet(text: text)
+        let inserted = updateBullets(at: focus) { list in
+            if let siblingID, let index = list.firstIndex(where: { $0.id == siblingID }) {
+                list.insert(bullet, at: index + 1)
+            } else {
+                list.insert(bullet, at: 0)
+            }
+        }
+        return inserted ? bullet.id : nil
+    }
+
     @discardableResult
     func addBullet(_ text: String, at focus: DraftFocus, isTranscribing: Bool = false) -> UUID? {
         let bullet = DraftBullet(text: text, isTranscribing: isTranscribing)
@@ -294,6 +315,7 @@ final class DraftStore: ObservableObject {
 
         guard let index = drafts.firstIndex(where: { $0.id == id }) else { return } // deleted meanwhile
         let createdAt = drafts[index].createdAt
+        let bullets = drafts[index].bullets
         let replacements = routes.enumerated().map { offset, route in
             NoteDraft(
                 id: offset == 0 ? id : UUID(),
@@ -302,7 +324,9 @@ final class DraftStore: ObservableObject {
                 newHeader: route.newHeader,
                 isUnfiled: route.isUnfiled,
                 notice: notice,
-                createdAt: createdAt
+                createdAt: createdAt,
+                // Bullets added while it was being sorted stay with the first note.
+                bullets: offset == 0 ? bullets : []
             )
         }
         drafts.replaceSubrange(index...index, with: replacements)
@@ -387,7 +411,9 @@ extension DraftStore {
         let note = OutlineItem(
             title: title,
             children: lines.dropFirst().map { OutlineItem(title: $0) }
-                + draft.bullets.filter { !$0.isTranscribing }.map(\.outlineItem)
+                + draft.bullets
+                    .filter { !$0.isTranscribing && !$0.text.trimmingCharacters(in: .whitespaces).isEmpty }
+                    .map(\.outlineItem)
         )
         switch insert(note, draft.headerID, draft.newHeader) {
         case .success(let landedIn):
