@@ -2975,7 +2975,8 @@ struct WorkspaceView: View {
     @State private var isSplitViewEnabled = false
     @State private var isPinnedSidebarEnabled = true
     @State private var isTaskSidebarEnabled = true
-    @AppStorage("subnote.drafts.visible") private var isDraftsPanelEnabled = false
+    /// Which tab the right sidebar shows: Tasks or Drafts.
+    @AppStorage("subnote.rightSidebar.tab") private var rightSidebarTab = RightSidebarTab.tasks
     @State private var isSearchPresented = false
     @AppStorage("subnote.hideDone.global") private var hidesCompletedGlobally = false
     @State private var selectedSidebarTag: String?
@@ -3051,7 +3052,7 @@ struct WorkspaceView: View {
                     isSearchPresented = true
                 },
                 onToggleDrafts: {
-                    isDraftsPanelEnabled.toggle()
+                    toggleDraftsTab()
                 },
                 onPaneCommand: { kind in
                     sendToActivePane(PaneCommand(kind))
@@ -3110,31 +3111,29 @@ struct WorkspaceView: View {
                     .padding(.vertical, WorkspacePanelStyle.inset)
             }
 
-            if isDraftsPanelEnabled {
-                DraftsPanel(
-                    store: store,
-                    currentItemID: activeAIItemID,
-                    onOpenItem: { id in
-                        openInActivePane(id)
-                    },
-                    onClose: {
-                        isDraftsPanelEnabled = false
-                    }
-                )
-                .frame(width: 340)
-                .workspacePanel()
-                .padding(.trailing, WorkspacePanelStyle.inset)
-                .padding(.vertical, WorkspacePanelStyle.inset)
-            }
-
             if isTaskSidebarEnabled {
-                TagSidebar(
-                    store: store,
-                    selectedTag: $selectedSidebarTag,
-                    onOpenItem: { id in
-                        openInActivePane(id)
+                Group {
+                    switch rightSidebarTab {
+                    case .tasks:
+                        TagSidebar(
+                            store: store,
+                            selectedTag: $selectedSidebarTag,
+                            onOpenItem: { id in
+                                openInActivePane(id)
+                            },
+                            tabSwitcher: AnyView(RightSidebarTabSwitcher(selection: $rightSidebarTab))
+                        )
+                    case .drafts:
+                        DraftsPanel(
+                            store: store,
+                            currentItemID: activeAIItemID,
+                            onOpenItem: { id in
+                                openInActivePane(id)
+                            },
+                            tabSwitcher: AnyView(RightSidebarTabSwitcher(selection: $rightSidebarTab))
+                        )
                     }
-                )
+                }
                 .frame(width: 340)
                 .workspacePanel()
                 .padding(.trailing, WorkspacePanelStyle.inset)
@@ -3209,6 +3208,16 @@ struct WorkspaceView: View {
         }
     }
 
+    /// ⇧⌘D: show the Drafts tab, or go back to Tasks when it's already showing.
+    private func toggleDraftsTab() {
+        if isTaskSidebarEnabled, rightSidebarTab == .drafts {
+            rightSidebarTab = .tasks
+        } else {
+            isTaskSidebarEnabled = true
+            rightSidebarTab = .drafts
+        }
+    }
+
     private func openInActivePane(_ id: UUID) {
         if isSplitViewEnabled, isSecondaryPaneActive {
             secondaryFocusRequest = id
@@ -3237,17 +3246,9 @@ struct WorkspaceView: View {
             WindowControlButton(
                 systemImage: "checklist",
                 isActive: isTaskSidebarEnabled,
-                help: isTaskSidebarEnabled ? "Hide Tasks (⌘I)" : "Show Tasks (⌘I)"
+                help: isTaskSidebarEnabled ? "Hide Tasks and Drafts (⌘I)" : "Show Tasks and Drafts (⌘I)"
             ) {
                 isTaskSidebarEnabled.toggle()
-            }
-
-            WindowControlButton(
-                systemImage: "tray.and.arrow.down",
-                isActive: isDraftsPanelEnabled,
-                help: isDraftsPanelEnabled ? "Hide Drafts (⇧⌘D)" : "Show Drafts (⇧⌘D)"
-            ) {
-                isDraftsPanelEnabled.toggle()
             }
 
             WindowControlButton(
@@ -4323,6 +4324,8 @@ struct TagSidebar: View {
     @ObservedObject var store: OutlineStore
     @Binding var selectedTag: String?
     let onOpenItem: (UUID) -> Void
+    /// Shown in place of the "Tasks" title when the sidebar has tabs.
+    var tabSwitcher: AnyView? = nil
 
     @State private var paneID = UUID()
     @State private var editingItemID: UUID?
@@ -4350,10 +4353,14 @@ struct TagSidebar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                Text("Tasks")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+                if let tabSwitcher {
+                    tabSwitcher
+                } else {
+                    Text("Tasks")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
 
                 Spacer(minLength: 8)
 

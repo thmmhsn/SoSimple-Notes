@@ -226,7 +226,8 @@ struct DraftsPanel: View {
     /// The note open in the active pane; only used to break ties between same-named headers.
     let currentItemID: UUID?
     let onOpenItem: (UUID) -> Void
-    let onClose: () -> Void
+    /// The Tasks | Drafts switcher, shown in place of the title.
+    var tabSwitcher: AnyView? = nil
 
     @ObservedObject private var drafts = DraftStore.shared
     @StateObject private var recorder = DraftRecorder()
@@ -285,6 +286,7 @@ struct DraftsPanel: View {
         .onReceive(NotificationCenter.default.publisher(for: .openAIKeyChanged)) { _ in
             hasAPIKey = OpenAISettings.hasAPIKey
         }
+        .surfaceBackground(.tasks)
         .onDisappear { recorder.cancel() }
     }
 
@@ -294,12 +296,11 @@ struct DraftsPanel: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Text("Drafts")
-                .font(.system(size: 13, weight: .semibold))
-            if !drafts.drafts.isEmpty {
-                Text("\(drafts.drafts.count)")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
+            if let tabSwitcher {
+                tabSwitcher
+            } else {
+                Text("Drafts")
+                    .font(.system(size: 13, weight: .semibold))
             }
             Spacer()
             if readyCount > 1 {
@@ -307,13 +308,6 @@ struct DraftsPanel: View {
                     .controlSize(.small)
                     .help("Push every draft that has a path")
             }
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help("Hide Drafts (⇧⌘D)")
         }
         .padding(.horizontal, 14)
         .padding(.top, 12)
@@ -516,6 +510,46 @@ struct DraftsPanel: View {
             }
             return nil
         }
+    }
+}
+
+// MARK: - Sidebar tabs
+
+enum RightSidebarTab: String {
+    case tasks
+    case drafts
+}
+
+/// "Tasks | Drafts" at the top of the right sidebar. Drafts shows how many are waiting.
+struct RightSidebarTabSwitcher: View {
+    @Binding var selection: RightSidebarTab
+    @ObservedObject private var drafts = DraftStore.shared
+
+    var body: some View {
+        HStack(spacing: 2) {
+            tab("Tasks", .tasks, help: "Tasks (⌘I hides the sidebar)")
+            tab(drafts.drafts.isEmpty ? "Drafts" : "Drafts \(drafts.drafts.count)", .drafts, help: "Drafts (⇧⌘D)")
+        }
+    }
+
+    private func tab(_ title: String, _ value: RightSidebarTab, help: String) -> some View {
+        let isSelected = selection == value
+        return Button {
+            selection = value
+        } label: {
+            Text(title)
+                .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.primary.opacity(isSelected ? 0.09 : 0))
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
     }
 }
 
