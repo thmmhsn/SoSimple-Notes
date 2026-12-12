@@ -136,6 +136,8 @@ struct ReturnSubmittingTextView: UIViewRepresentable {
     /// Called on Return with the text that followed the cursor, which has
     /// already been removed from this field so it can move to the new row.
     let onSubmit: (String) -> Void
+    /// The keyboard's Return key label.
+    var returnKeyType: UIReturnKeyType = .next
 
     func makeUIView(context: Context) -> UITextView {
         let textView = UITextView()
@@ -144,7 +146,7 @@ struct ReturnSubmittingTextView: UIViewRepresentable {
         textView.isScrollEnabled = false
         textView.textContainerInset = .zero
         textView.textContainer.lineFragmentPadding = 0
-        textView.returnKeyType = .next
+        textView.returnKeyType = returnKeyType
         textView.font = .preferredFont(forTextStyle: .body)
         textView.adjustsFontForContentSizeCategory = true
         textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)

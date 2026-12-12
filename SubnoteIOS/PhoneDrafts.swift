@@ -396,7 +396,7 @@ private struct PhoneDraftDetailView: View {
                         .font(.title3.weight(.semibold))
                         .textFieldStyle(.plain)
                         .focused($isTitleFocused)
-                        .submitLabel(.next)
+                        .submitLabel(.done)
                         .onSubmit(titleSubmitted)
 
                         Button(action: onPickPath) {
@@ -475,11 +475,18 @@ private struct PhoneDraftDetailView: View {
                         if editingBulletID == bullet.id { editingBulletID = nil }
                     },
                     onSubmit: { carriedText in
-                        // Return starts the next bullet, carrying any text after the cursor.
-                        if let id = drafts.insertBullet(carriedText, after: bullet.id, at: focus) {
-                            editingBulletID = id
+                        // Return closes the keyboard. The text view already cut what
+                        // followed the cursor, so put it back.
+                        let current = drafts.bullets(at: focus)?.first { $0.id == bullet.id }?.text ?? ""
+                        let full = current + carriedText
+                        if full.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            drafts.removeBullet(bullet.id, at: focus)
+                        } else if !carriedText.isEmpty {
+                            drafts.setBulletText(bullet.id, at: focus, to: full)
                         }
-                    }
+                        editingBulletID = nil
+                    },
+                    returnKeyType: .done
                 )
             }
         }
@@ -494,16 +501,14 @@ private struct PhoneDraftDetailView: View {
         }
     }
 
-    /// Return in the title: a new draft gets sorted, then typing moves on to a bullet.
+    /// Return in the title closes the keyboard; a new draft gets sorted.
     private func titleSubmitted() {
+        isTitleFocused = false
         guard let draft else { return }
         let text = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !text.isEmpty, draft.isUnfiled, draft.headerID == nil, draft.newHeader == nil, draft.notice == nil {
             let headers = DraftHeaderIndex.headers(in: store.items)
             Task { await drafts.submit(text, replacing: draftID, headers: headers, currentID: nil) }
-        }
-        if let id = drafts.insertBullet("", after: nil, at: focus) {
-            editingBulletID = id
         }
     }
 }
