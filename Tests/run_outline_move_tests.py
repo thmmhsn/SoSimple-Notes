@@ -15,6 +15,7 @@ start = source.index('    init() {', source.index('final class OutlineStore:'))
 end = source.index('    deinit {', start)
 source = source[:start] + '''    init(testItems: [OutlineItem]) {
         storageURL = URL(fileURLWithPath: "/dev/null")
+        syncMonitor = SyncStatusMonitor(url: storageURL)
         isLoadingItems = true
         items = testItems
         rebuildIndexes()
@@ -118,6 +119,45 @@ source += r'''
         precondition(emptyStore.pasteOutline([pasted], intoChildrenOf: nil) == pasted.id)
         precondition(emptyStore.items.map(\.id) == [pasted.id])
         testUndoManager.endUndoGrouping()
+
+        // Multi-row indent/outdent keeps order and is one undo step.
+        let p = OutlineItem(title: "P")
+        let x = OutlineItem(title: "X")
+        let y = OutlineItem(title: "Y")
+        let z = OutlineItem(title: "Z")
+        let multiOriginal = [p, x, y, z]
+        let multiStore = OutlineStore(testItems: multiOriginal)
+        testUndoManager.removeAllActions()
+        testUndoManager.beginUndoGrouping()
+        precondition(multiStore.indentItems([x.id, y.id]) == [p.id])
+        testUndoManager.endUndoGrouping()
+        precondition(multiStore.item(for: p.id)?.children.map(\.id) == [x.id, y.id])
+        precondition(multiStore.items.map(\.id) == [p.id, z.id])
+        precondition(multiStore.descendantIDs(of: nil) == [p.id, x.id, y.id, z.id])
+        precondition(multiStore.descendantIDs(of: p.id) == [x.id, y.id])
+        testUndoManager.beginUndoGrouping()
+        precondition(multiStore.outdentItems([x.id, y.id]))
+        testUndoManager.endUndoGrouping()
+        precondition(multiStore.items.map(\.id) == [p.id, x.id, y.id, z.id])
+        testUndoManager.undo()
+        precondition(multiStore.item(for: p.id)?.children.map(\.id) == [x.id, y.id])
+        testUndoManager.undo()
+        precondition(multiStore.items == multiOriginal)
+        // The first row has no previous sibling, so the next selected row must
+        // not be nested under it.
+        let firstRowStore = OutlineStore(testItems: multiOriginal)
+        precondition(firstRowStore.indentItems([p.id, x.id]).isEmpty)
+        precondition(firstRowStore.items.map(\.id) == [p.id, x.id, y.id, z.id])
+        // Blocked parents keep their children.
+        let blockedStore = OutlineStore(testItems: [OutlineItem(title: "Q", children: [x])])
+        precondition(!blockedStore.outdentItems([x.id], blockedParentIDs: [blockedStore.items[0].id]))
+        // Bulk completion completes all, then reopens all.
+        testUndoManager.beginUndoGrouping()
+        multiStore.toggleComplete([x.id, y.id])
+        precondition(multiStore.isComplete(x.id) && multiStore.isComplete(y.id))
+        multiStore.toggleComplete([x.id, y.id])
+        precondition(!multiStore.isComplete(x.id) && !multiStore.isComplete(y.id))
+        testUndoManager.endUndoGrouping()
         print("Outline move regression checks passed")
     }
 }
@@ -127,5 +167,6 @@ with tempfile.TemporaryDirectory(prefix='outline-move-tests-') as directory:
     swift = path / 'OutlineMoveTests.swift'
     swift.write_text(source)
     subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-module-cache-path',
-                    str(path / 'ModuleCache'), str(swift), '-o', str(path / 'tests')], check=True)
+                    str(path / 'ModuleCache'), str(swift), str(root / 'SoSimple/SyncStatus.swift'),
+                    '-o', str(path / 'tests')], check=True)
     subprocess.run([str(path / 'tests')], check=True)

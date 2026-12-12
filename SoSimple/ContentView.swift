@@ -359,6 +359,39 @@ struct OutlineDropTarget: Equatable {
     let placement: OutlineDropPlacement
 }
 
+/// A one-shot command sent from the workspace to a single editor pane.
+struct PaneCommand: Equatable {
+    enum Kind {
+        case back
+        case forward
+        case find
+        case findNext
+        case findPrevious
+    }
+
+    let kind: Kind
+    private let token = UUID()
+
+    init(_ kind: Kind) {
+        self.kind = kind
+    }
+}
+
+struct PaneScrollRequest: Equatable {
+    let itemID: UUID
+    private let token = UUID()
+
+    init(itemID: UUID) {
+        self.itemID = itemID
+    }
+}
+
+/// Inline find-in-note highlighting for one row.
+struct FindHighlight: Equatable {
+    let query: String
+    let isCurrent: Bool
+}
+
 private func styledInlineTagText(_ title: String, isComplete: Bool) -> AttributedString {
     var attributed = AttributedString(title.isEmpty ? "Untitled" : title)
     attributed.font = .system(size: 14)
@@ -846,6 +879,19 @@ final class OutlineStore: ObservableObject {
         parentByID[id]
     }
 
+    /// Every note under `id` (or the whole outline when nil), in outline order.
+    func descendantIDs(of id: UUID?) -> [UUID] {
+        var ids: [UUID] = []
+        func append(_ source: [OutlineItem]) {
+            for item in source {
+                ids.append(item.id)
+                append(childrenByID[item.id] ?? item.children)
+            }
+        }
+        append(id.map { childrenByID[$0] ?? [] } ?? items)
+        return ids
+    }
+
     func title(for id: UUID) -> String {
         itemSummaries[id]?.title ?? ""
     }
@@ -870,7 +916,12 @@ final class OutlineStore: ObservableObject {
         if let bucket = taskBucket(for: tag) {
             var rows: [TaggedOutlineItem] = []
             appendTaskItems(in: bucket.children, path: [bucket.title], parentID: bucket.id, inheritedProjectTitle: nil, into: &rows)
-            bucketItems = rows
+            // Nested bucket tasks are shown indented under their parent task.
+            bucketItems = rows.map { row in
+                var row = row
+                row.depth = max(row.path.count - 1, 0)
+                return row
+            }
         } else {
             bucketItems = []
         }
@@ -1145,6 +1196,88 @@ final class OutlineStore: ObservableObject {
         mutateAtomically(actionName: "Outdent Note") { source in
             outdent(id, in: &source)
         }
+    }
+
+    /// Indents several notes in one undoable step. `ids` must be in outline
+    /// order; consecutive siblings end up together under the same new parent.
+    /// A note whose previous sibling is itself one of `ids` (and so could not
+    /// be indented) stays put instead of being nested under it.
+    /// Returns the new parents' IDs.
+    @discardableResult
+    func indentItems(_ ids: [UUID], skippingCompleted: Bool = false) -> Set<UUID> {
+        let idSet = Set(ids)
+        var newParentIDs = Set<UUID>()
+        _ = mutateAtomically(actionName: ids.count == 1 ? "Indent Note" : "Indent Notes") { source in
+            for id in ids {
+                guard let location = location(of: id, parentID: nil, in: source) else { continue }
+                let siblings = location.parentID.flatMap { findItem(with: $0, in: source)?.children } ?? source
+                guard let newParent = siblings[..<location.index].last(where: { !skippingCompleted || !$0.isComplete }),
+                      !idSet.contains(newParent.id),
+                      let item = remove(id, from: &source)
+                else { continue }
+                guard insertAsChild(item, of: newParent.id, in: &source) else { return false }
+                newParentIDs.insert(newParent.id)
+            }
+            return !newParentIDs.isEmpty
+        }
+        return newParentIDs
+    }
+
+    /// Outdents several notes in one undoable step, keeping their order.
+    /// Notes whose parent is in `blockedParentIDs` (or that have no parent)
+    /// are left alone. Returns whether anything moved.
+    @discardableResult
+    func outdentItems(_ ids: [UUID], blockedParentIDs: Set<UUID> = []) -> Bool {
+        mutateAtomically(actionName: ids.count == 1 ? "Outdent Note" : "Outdent Notes") { source in
+            var didMove = false
+            // Each outdented note lands right after its old parent, so walk
+            // backwards to keep consecutive siblings in their original order.
+            for id in ids.reversed() {
+                guard let parentID = location(of: id, parentID: nil, in: source)?.parentID,
+                      !blockedParentIDs.contains(parentID)
+                else { continue }
+                if outdent(id, in: &source) {
+                    didMove = true
+                }
+            }
+            return didMove
+        }
+    }
+
+    /// Marks every note in `ids` complete, or reopens them all when they are
+    /// already complete.
+    func toggleComplete(_ ids: [UUID]) {
+        let existingIDs = ids.filter { itemSummaries[$0] != nil }
+        guard !existingIDs.isEmpty else { return }
+        if existingIDs.count == 1 {
+            toggleComplete(existingIDs[0])
+            return
+        }
+        let newValue = !existingIDs.allSatisfy { isComplete($0) }
+        _ = mutateAtomically(actionName: newValue ? "Complete Notes" : "Mark Notes Open") { source in
+            var didChange = false
+            for id in existingIDs {
+                didChange = update(id, in: &source) { item in
+                    item.isComplete = newValue
+                } || didChange
+            }
+            return didChange
+        }
+    }
+
+    /// Whether `id` is the Tasks root, a task bucket (Inbox/Later), or a TODO
+    /// node: containers whose children appear as tasks in the sidebar.
+    func isTaskContainer(_ id: UUID) -> Bool {
+        let title = title(for: id)
+        if isTodoNodeTitle(title) {
+            return true
+        }
+        if parentByID[id] == nil {
+            return isTitle(title, equalTo: taskRootTitle)
+        }
+        guard let parentID = parentByID[id], parentByID[parentID] == nil else { return false }
+        return isTitle(self.title(for: parentID), equalTo: taskRootTitle)
+            && (isTitle(title, equalTo: inboxTaskTitle) || isTitle(title, equalTo: laterTaskTitle))
     }
 
     @discardableResult
@@ -1965,10 +2098,19 @@ struct ContentView: View {
     let onAIContextChange: (UUID?) -> Void
     let onActivate: () -> Void
     let onFocusedItemChange: (UUID?) -> Void
+    let paneCommand: PaneCommand?
     @Binding private var focusRequest: UUID?
     @State private var paneID = UUID()
     @State private var editingItemID: UUID?
     @State private var focusedItemID: UUID?
+    /// Zoom history for this pane (nil = the full outline), like a browser's.
+    @State private var backHistory: [UUID?] = []
+    @State private var forwardHistory: [UUID?] = []
+    @State private var isFindBarPresented = false
+    @State private var findQuery = ""
+    @State private var findMatchIndex = 0
+    @State private var scrollRequest: PaneScrollRequest?
+    @FocusState private var isFindFieldFocused: Bool
     @State private var collapsedItemIDs = Set<UUID>()
     @State private var selectedItemIDs = Set<UUID>()
     @State private var activeDropTarget: OutlineDropTarget?
@@ -1990,6 +2132,7 @@ struct ContentView: View {
         updatesWindowTitle: Bool = true,
         focusRequest: Binding<UUID?> = .constant(nil),
         hidesCompletedItems: Bool = false,
+        paneCommand: PaneCommand? = nil,
         onAIContextChange: @escaping (UUID?) -> Void = { _ in },
         onActivate: @escaping () -> Void = {},
         initialFocusedItemID: UUID? = nil,
@@ -1999,6 +2142,7 @@ struct ContentView: View {
         self.minimumWidth = minimumWidth
         self.updatesWindowTitle = updatesWindowTitle
         self.hidesCompletedItems = hidesCompletedItems
+        self.paneCommand = paneCommand
         self.onAIContextChange = onAIContextChange
         self.onActivate = onActivate
         self.onFocusedItemChange = onFocusedItemChange
@@ -2061,9 +2205,29 @@ struct ContentView: View {
                     },
                     onPasteOutline: {
                         pasteOutlineAfterSelection()
+                    },
+                    onToggleCompleteSelection: {
+                        store.toggleComplete(selectedRootItemIDsInOrder)
+                    },
+                    onIndentSelection: {
+                        indentSelection()
+                    },
+                    onOutdentSelection: {
+                        outdentSelection()
+                    },
+                    onClearSelection: {
+                        clearSelection()
                     }
                 )
                 .frame(width: 0, height: 0)
+
+                NavigationGestureMonitor(
+                    canGoBack: !backHistory.isEmpty,
+                    canGoForward: !forwardHistory.isEmpty,
+                    onBack: goBack,
+                    onForward: goForward
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 DropStateMouseUpMonitor(
                     isActive: draggedItemID != nil || activeDropTarget != nil,
@@ -2094,6 +2258,17 @@ struct ContentView: View {
         .onChange(of: focusedItemID) { _, id in
             onFocusedItemChange(id)
         }
+        .onChange(of: paneCommand) { _, command in
+            guard let command else { return }
+            handle(command)
+        }
+        .onChange(of: activeDropTarget) { _, target in
+            springLoadCollapsedDropTarget(target)
+        }
+        .onChange(of: findQuery) { _, _ in
+            findMatchIndex = 0
+            revealCurrentFindMatch()
+        }
         .onAppear {
             initializeCollapsedItemsIfNeeded()
         }
@@ -2106,7 +2281,12 @@ struct ContentView: View {
     private var outlineContent: some View {
         VStack(spacing: 0) {
             header
+            if isFindBarPresented {
+                Divider()
+                findBar
+            }
             Divider()
+            ScrollViewReader { scrollProxy in
             ScrollView {
                 ZStack(alignment: .topLeading) {
                     Color.clear
@@ -2114,6 +2294,7 @@ struct ContentView: View {
                         .gesture(selectionDragGesture)
 
                     LazyVStack(alignment: .leading, spacing: 0) {
+                        let currentFindMatchID = self.currentFindMatchID
                         if let focusedItem {
                             FocusedTitleTextField(
                                 paneID: paneID,
@@ -2128,6 +2309,9 @@ struct ContentView: View {
                                 },
                                 onCreateRow: { carriedText in
                                     addItemForCurrentView(title: carriedText)
+                                },
+                                onToggleComplete: {
+                                    store.toggleComplete(focusedItem.id)
                                 }
                             )
                             .onChange(of: isFocusedTitleEditing) { _, isEditing in
@@ -2152,6 +2336,7 @@ struct ContentView: View {
                                 childCount: store.childCount(for: item.id),
                                 isComplete: store.isComplete(item.id),
                                 isSelected: selectedItemIDs.contains(item.id),
+                                findHighlight: findHighlight(for: item.id, currentMatchID: currentFindMatchID),
                                 editingItemID: $editingItemID,
                                 activeDropTarget: $activeDropTarget,
                                 draggedItemID: $draggedItemID,
@@ -2248,15 +2433,17 @@ struct ContentView: View {
                     }
                 }
                 .background(
-                    // ⌘-drag draws the selection rectangle from anywhere in the pane,
-                    // including on top of rows.
+                    // ⌘-drag draws the selection rectangle from anywhere, rows included.
                     CommandSelectionDragMonitor(
+                        paneID: paneID,
                         onDrag: { location in
-                            updateSelectionDrag(to: location, allowsStartOnRow: true)
+                            updateSelectionDrag(to: location, startsAnywhere: true)
                         },
-                        onEnd: {
-                            selectionDragStart = nil
-                            selectionDragCurrent = nil
+                        onSelect: { ids in
+                            selectedItemIDs = ids
+                        },
+                        onEnd: { ids in
+                            finishCommandSelectionDrag(with: ids)
                         }
                     )
                 )
@@ -2270,13 +2457,235 @@ struct ContentView: View {
             // identity the scroll view keeps the old offset and lazy layout, leaving the
             // zoomed note scrolled out of view so the pane looks empty.
             .id(focusedItemID)
+            .onChange(of: scrollRequest) { _, request in
+                guard let request else { return }
+                // Let newly expanded rows lay out before scrolling to them.
+                DispatchQueue.main.async {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        scrollProxy.scrollTo(request.itemID, anchor: .center)
+                    }
+                }
+            }
+            }
+        }
+    }
+
+    private var findBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+
+            TextField(findPlaceholder, text: $findQuery)
+                .textFieldStyle(.plain)
+                .focused($isFindFieldFocused)
+                .onSubmit {
+                    moveFindMatch(by: NSEvent.modifierFlags.contains(.shift) ? -1 : 1)
+                    isFindFieldFocused = true
+                }
+                .onExitCommand {
+                    closeFindBar()
+                }
+
+            if !trimmedFindQuery.isEmpty {
+                Text(findMatches.isEmpty ? "No matches" : "\(min(findMatchIndex, findMatches.count - 1) + 1) of \(findMatches.count)")
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+
+            Button {
+                moveFindMatch(by: -1)
+            } label: {
+                Image(systemName: "chevron.up")
+            }
+            .buttonStyle(.borderless)
+            .disabled(findMatches.isEmpty)
+            .help("Previous match (⇧⌘G)")
+
+            Button {
+                moveFindMatch(by: 1)
+            } label: {
+                Image(systemName: "chevron.down")
+            }
+            .buttonStyle(.borderless)
+            .disabled(findMatches.isEmpty)
+            .help("Next match (⌘G)")
+
+            Button("Done") {
+                closeFindBar()
+            }
+            .buttonStyle(.borderless)
+        }
+        .font(.system(size: 12))
+        .padding(.horizontal, 20)
+        .padding(.vertical, 6)
+    }
+
+    private var findPlaceholder: String {
+        guard let focusedItem else { return "Find in all notes" }
+        let title = taskSidebarDisplayTitle(focusedItem.title)
+        return "Find in \(title)"
+    }
+
+    private var trimmedFindQuery: String {
+        findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Notes under the current zoom level whose text contains the find query,
+    /// in outline order (collapsed notes included).
+    private var findMatches: [UUID] {
+        let query = trimmedFindQuery
+        guard isFindBarPresented, !query.isEmpty else { return [] }
+        return store.descendantIDs(of: focusedItemID).filter { id in
+            if hidesCompletedItems, store.isComplete(id) { return false }
+            return store.title(for: id).range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        }
+    }
+
+    private var currentFindMatchID: UUID? {
+        let matches = findMatches
+        return matches.indices.contains(findMatchIndex) ? matches[findMatchIndex] : nil
+    }
+
+    private func findHighlight(for id: UUID, currentMatchID: UUID?) -> FindHighlight? {
+        let query = trimmedFindQuery
+        guard isFindBarPresented, !query.isEmpty,
+              store.title(for: id).range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        else { return nil }
+        return FindHighlight(query: query, isCurrent: id == currentMatchID)
+    }
+
+    private func openFindBar() {
+        isFindBarPresented = true
+        editingItemID = nil
+        isFocusedTitleEditing = false
+        DispatchQueue.main.async {
+            isFindFieldFocused = true
+        }
+        revealCurrentFindMatch()
+    }
+
+    private func closeFindBar() {
+        let matches = findMatches
+        let currentMatch = matches.indices.contains(findMatchIndex) ? matches[findMatchIndex] : nil
+        isFindBarPresented = false
+        isFindFieldFocused = false
+        // Leave the cursor on the match the user found.
+        if let currentMatch {
+            editingItemID = currentMatch
+        }
+    }
+
+    private func moveFindMatch(by offset: Int) {
+        let matches = findMatches
+        guard !matches.isEmpty else { return }
+        findMatchIndex = (min(findMatchIndex, matches.count - 1) + offset + matches.count) % matches.count
+        revealCurrentFindMatch()
+    }
+
+    /// Expands the current match's collapsed ancestors and scrolls it into view.
+    private func revealCurrentFindMatch() {
+        let matches = findMatches
+        guard matches.indices.contains(findMatchIndex) else { return }
+        let id = matches[findMatchIndex]
+        var ancestorID = store.parentID(for: id)
+        while let currentID = ancestorID, currentID != focusedItemID {
+            collapsedItemIDs.remove(currentID)
+            ancestorID = store.parentID(for: currentID)
+        }
+        scrollRequest = PaneScrollRequest(itemID: id)
+    }
+
+    private func handle(_ command: PaneCommand) {
+        switch command.kind {
+        case .back:
+            goBack()
+        case .forward:
+            goForward()
+        case .find:
+            openFindBar()
+        case .findNext:
+            if isFindBarPresented { moveFindMatch(by: 1) } else { openFindBar() }
+        case .findPrevious:
+            if isFindBarPresented { moveFindMatch(by: -1) } else { openFindBar() }
+        }
+    }
+
+    // MARK: Navigation history
+
+    /// Zooms to `id` (nil = full outline), recording the current view so it
+    /// can be returned to with back/forward.
+    private func navigate(to id: UUID?) {
+        guard id != focusedItemID else { return }
+        backHistory.append(focusedItemID)
+        if backHistory.count > 200 {
+            backHistory.removeFirst(backHistory.count - 200)
+        }
+        forwardHistory.removeAll()
+        focusedItemID = id
+    }
+
+    private func goBack() {
+        while let entry = backHistory.popLast() {
+            guard entry != focusedItemID, isNavigable(entry) else { continue }
+            forwardHistory.append(focusedItemID)
+            showHistoryEntry(entry)
+            return
+        }
+    }
+
+    private func goForward() {
+        while let entry = forwardHistory.popLast() {
+            guard entry != focusedItemID, isNavigable(entry) else { continue }
+            backHistory.append(focusedItemID)
+            showHistoryEntry(entry)
+            return
+        }
+    }
+
+    private func isNavigable(_ id: UUID?) -> Bool {
+        guard let id else { return true }
+        return store.focusedItem(focusedItemID: id) != nil
+    }
+
+    private func showHistoryEntry(_ id: UUID?) {
+        isFocusedTitleEditing = false
+        selectedItemIDs = []
+        editingItemID = nil
+        focusedItemID = id
+        onAIContextChange(id)
+    }
+
+    /// While dragging a note over the middle of a collapsed note, open it after
+    /// a short pause so the note can be dropped anywhere inside it.
+    private func springLoadCollapsedDropTarget(_ target: OutlineDropTarget?) {
+        guard let target, target.placement == .child,
+              collapsedItemIDs.contains(target.id),
+              store.childCount(for: target.id) > 0
+        else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+            guard activeDropTarget == target, OutlineDragSession.activeItemID != nil else { return }
+            collapsedItemIDs.remove(target.id)
         }
     }
 
     private var header: some View {
         HStack(spacing: 8) {
+            Button(action: goBack) {
+                Image(systemName: "chevron.backward")
+            }
+            .buttonStyle(.borderless)
+            .disabled(backHistory.isEmpty)
+            .help("Back (⌘[ or swipe right)")
+
+            Button(action: goForward) {
+                Image(systemName: "chevron.forward")
+            }
+            .buttonStyle(.borderless)
+            .disabled(forwardHistory.isEmpty)
+            .help("Forward (⌘] or swipe left)")
+
             Button {
-                focusedItemID = nil
+                navigate(to: nil)
                 editingItemID = nil
                 selectedItemIDs = []
                 onAIContextChange(nil)
@@ -2333,7 +2742,7 @@ struct ContentView: View {
     private func focusAndEditFirstVisible(_ id: UUID) {
         isFocusedTitleEditing = false
         selectedItemIDs = []
-        focusedItemID = id
+        navigate(to: id)
         onAIContextChange(id)
         editingItemID = visibleItems.first?.id
     }
@@ -2341,7 +2750,7 @@ struct ContentView: View {
     private func focusItem(_ id: UUID) {
         isFocusedTitleEditing = false
         selectedItemIDs = []
-        focusedItemID = id
+        navigate(to: id)
         onAIContextChange(id)
         editingItemID = nil
     }
@@ -2366,6 +2775,8 @@ struct ContentView: View {
     /// already selected. The row being edited joins the selection first so
     /// ⌘-clicking a second row selects both.
     private func toggleRowSelection(_ id: UUID) {
+        // The mouse-up that ends a ⌘-drag selection isn't a ⌘-click.
+        if CommandSelectionDragMonitor.didJustEndDrag { return }
         // The chevron button and the row's tap gesture can both report the same
         // click; mouse-down and mouse-up share an event number.
         // The text view handles the mouse-down; the row's tap gesture may then
@@ -2414,15 +2825,49 @@ struct ContentView: View {
             }
             .onEnded { value in
                 updateSelectionDrag(to: value.location)
-                selectionDragStart = nil
-                selectionDragCurrent = nil
+                endSelectionDrag()
             }
     }
 
+    private func finishCommandSelectionDrag(with ids: Set<UUID>) {
+        selectionDragStart = nil
+        selectionDragCurrent = nil
+        applyFinalDragSelection(ids)
+    }
+
+    /// Sets the rectangle's selection now and again just after the mouse-up has
+    /// been handled, so nothing triggered by that mouse-up can change it.
+    private func applyFinalDragSelection(_ ids: Set<UUID>) {
+        selectedItemIDs = ids
+        editingItemID = nil
+        isFocusedTitleEditing = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            selectedItemIDs = ids
+            editingItemID = nil
+        }
+    }
+
+    private func endSelectionDrag() {
+        guard selectionDragStart != nil else { return }
+        let finalSelection = selectedItemIDs
+        selectionDragStart = nil
+        selectionDragCurrent = nil
+        // A ⌘-click handler on the row under the mouse-up may toggle that row
+        // afterwards; the rectangle's selection wins.
+        DispatchQueue.main.async {
+            selectedItemIDs = finalSelection
+        }
+    }
+
     private func requestDeleteSelection() {
-        guard selectedItemIDs.count > 1 else { return }
+        guard !selectedItemIDs.isEmpty else { return }
         pendingDeleteItemIDs = selectedItemIDs
-        isShowingDeleteSelectionConfirmation = true
+        if selectedItemIDs.count == 1 {
+            // A single note can be undone easily; skip the confirmation.
+            deletePendingSelection()
+        } else {
+            isShowingDeleteSelectionConfirmation = true
+        }
     }
 
     /// ⌘⇧⌫: deletes the selected rows, or the row being edited when nothing is
@@ -2447,10 +2892,42 @@ struct ContentView: View {
     }
 
     private func deletePendingSelection() {
-        store.removeItems(with: pendingDeleteItemIDs)
+        let removedIDs = pendingDeleteItemIDs
+        let nextEditingID = itemToEditAfterRemoving(removedIDs)
+        store.removeItems(with: removedIDs)
         selectedItemIDs = []
         pendingDeleteItemIDs = []
-        editingItemID = nil
+        isFocusedTitleEditing = false
+        editingItemID = nextEditingID
+    }
+
+    /// Selected notes that are not inside another selected note, in outline order.
+    private var selectedRootItemIDsInOrder: [UUID] {
+        visibleItems.map(\.id).filter { id in
+            guard selectedItemIDs.contains(id) else { return false }
+            var ancestorID = store.parentID(for: id)
+            while let currentID = ancestorID {
+                if selectedItemIDs.contains(currentID) {
+                    return false
+                }
+                ancestorID = store.parentID(for: currentID)
+            }
+            return true
+        }
+    }
+
+    private func indentSelection() {
+        let ids = selectedRootItemIDsInOrder
+        guard !ids.isEmpty else { return }
+        let newParentIDs = store.indentItems(ids, skippingCompleted: hidesCompletedItems)
+        collapsedItemIDs.subtract(newParentIDs)
+    }
+
+    private func outdentSelection() {
+        let ids = selectedRootItemIDsInOrder
+        guard !ids.isEmpty else { return }
+        // Outdenting a direct child of the focused note would move it out of view.
+        store.outdentItems(ids, blockedParentIDs: focusedItemID.map { [$0] } ?? [])
     }
 
     private func copyCurrentOutlineItems() -> Bool {
@@ -2543,19 +3020,7 @@ struct ContentView: View {
     }
 
     private var lastSelectedRootItemID: UUID? {
-        visibleItems
-            .map(\.id)
-            .last { id in
-                guard selectedItemIDs.contains(id) else { return false }
-                var ancestorID = store.parentID(for: id)
-                while let currentID = ancestorID {
-                    if selectedItemIDs.contains(currentID) {
-                        return false
-                    }
-                    ancestorID = store.parentID(for: currentID)
-                }
-                return true
-            }
+        selectedRootItemIDsInOrder.last
     }
 
     private func moveDraggedItem(_ id: UUID, to placement: OutlineDropPlacement, relativeTo targetID: UUID) {
@@ -2608,15 +3073,17 @@ struct ContentView: View {
         editingItemID = id
     }
 
-    private func updateSelectionDrag(to location: CGPoint, allowsStartOnRow: Bool = false) {
+    private func updateSelectionDrag(to location: CGPoint, startsAnywhere: Bool = false) {
         if selectionDragStart == nil {
-            guard allowsStartOnRow || !isPointInsideRow(location) else { return }
+            guard startsAnywhere || !isPointInsideRow(location) else { return }
             selectionDragStart = location
             editingItemID = nil
             isFocusedTitleEditing = false
         }
 
         selectionDragCurrent = location
+        // The ⌘-drag monitor reports the covered rows itself.
+        guard !startsAnywhere else { return }
 
         guard let selectionRectangle else {
             selectedItemIDs = []
@@ -2735,6 +3202,9 @@ struct WorkspaceView: View {
     /// Each pane's zoomed note, kept here so it survives the panes being rebuilt when split view toggles.
     @State private var mainPanePath: UUID?
     @State private var secondaryPanePath: UUID?
+    @State private var mainPaneCommand: PaneCommand?
+    @State private var secondaryPaneCommand: PaneCommand?
+    @State private var splitFraction: CGFloat = 0.5
     @State private var activeAIItemID: UUID?
     @State private var aiEditInstruction = ""
     @State private var isAIEditSubmitting = false
@@ -2768,7 +3238,7 @@ struct WorkspaceView: View {
                     store: store,
                     onOpenItem: { id in
                         isSearchPresented = false
-                        mainFocusRequest = id
+                        openInActivePane(id)
                     },
                     onDismiss: {
                         isSearchPresented = false
@@ -2813,6 +3283,9 @@ struct WorkspaceView: View {
                 onOpenSearch: {
                     isSearchPresented = true
                 },
+                onPaneCommand: { kind in
+                    sendToActivePane(PaneCommand(kind))
+                },
                 onOpenAIEditor: {
                     if !isAIEditSubmitting {
                         aiEditInstruction = ""
@@ -2838,11 +3311,7 @@ struct WorkspaceView: View {
                         store: store,
                         hidesCompletedItems: hidesCompletedGlobally,
                         onOpenItem: { id in
-                            if isSplitViewEnabled && isSecondaryPaneActive {
-                                secondaryFocusRequest = id
-                            } else {
-                                mainFocusRequest = id
-                            }
+                            openInActivePane(id)
                         }
                     )
                 }
@@ -2871,7 +3340,7 @@ struct WorkspaceView: View {
                     store: store,
                     selectedTag: $selectedSidebarTag,
                     onOpenItem: { id in
-                        mainFocusRequest = id
+                        openInActivePane(id)
                     }
                 )
                 .frame(width: 340)
@@ -2885,50 +3354,91 @@ struct WorkspaceView: View {
     @ViewBuilder
     private var editorPanels: some View {
         if isSplitViewEnabled {
-            HSplitView {
-                ContentView(
-                    store: store,
-                    minimumWidth: 320,
-                    updatesWindowTitle: false,
-                    focusRequest: $mainFocusRequest,
-                    hidesCompletedItems: hidesCompletedGlobally,
-                    onAIContextChange: { id in
-                        activeAIItemID = id
-                    },
-                    onActivate: {
-                        if isSecondaryPaneActive { isSecondaryPaneActive = false }
-                    },
-                    initialFocusedItemID: mainPanePath,
-                    onFocusedItemChange: { mainPanePath = $0 }
+            // A plain HStack instead of HSplitView: the NSSplitView-backed panes
+            // dropped clicks in the right-hand pane.
+            GeometryReader { proxy in
+                let totalWidth = proxy.size.width
+                let minimumPaneWidth = min(240, max(totalWidth / 2 - 1, 0))
+                let leftWidth = min(
+                    max(totalWidth * splitFraction, minimumPaneWidth),
+                    max(totalWidth - minimumPaneWidth - 1, minimumPaneWidth)
                 )
-                ContentView(
-                    store: store,
-                    minimumWidth: 320,
-                    updatesWindowTitle: false,
-                    focusRequest: $secondaryFocusRequest,
-                    hidesCompletedItems: hidesCompletedGlobally,
-                    onAIContextChange: { id in
-                        activeAIItemID = id
-                    },
-                    onActivate: {
-                        if !isSecondaryPaneActive { isSecondaryPaneActive = true }
-                    },
-                    initialFocusedItemID: secondaryPanePath,
-                    onFocusedItemChange: { secondaryPanePath = $0 }
-                )
+
+                HStack(spacing: 0) {
+                    ContentView(
+                        store: store,
+                        minimumWidth: 0,
+                        updatesWindowTitle: false,
+                        focusRequest: $mainFocusRequest,
+                        hidesCompletedItems: hidesCompletedGlobally,
+                        paneCommand: mainPaneCommand,
+                        onAIContextChange: { id in
+                            activeAIItemID = id
+                        },
+                        onActivate: {
+                            if isSecondaryPaneActive { isSecondaryPaneActive = false }
+                        },
+                        initialFocusedItemID: mainPanePath,
+                        onFocusedItemChange: { mainPanePath = $0 }
+                    )
+                    .frame(width: leftWidth)
+                    .clipped()
+
+                    SplitPaneDivider { locationX in
+                        guard totalWidth > 0 else { return }
+                        splitFraction = min(max(locationX / totalWidth, 0.15), 0.85)
+                    }
+
+                    ContentView(
+                        store: store,
+                        minimumWidth: 0,
+                        updatesWindowTitle: false,
+                        focusRequest: $secondaryFocusRequest,
+                        hidesCompletedItems: hidesCompletedGlobally,
+                        paneCommand: secondaryPaneCommand,
+                        onAIContextChange: { id in
+                            activeAIItemID = id
+                        },
+                        onActivate: {
+                            if !isSecondaryPaneActive { isSecondaryPaneActive = true }
+                        },
+                        initialFocusedItemID: secondaryPanePath,
+                        onFocusedItemChange: { secondaryPanePath = $0 }
+                    )
+                    .frame(maxWidth: .infinity)
+                    .clipped()
+                }
             }
+            .coordinateSpace(name: SplitPaneDivider.coordinateSpaceName)
             .background(WindowTabConfigurator(title: "Split View"))
         } else {
             ContentView(
                 store: store,
                 focusRequest: $mainFocusRequest,
                 hidesCompletedItems: hidesCompletedGlobally,
+                paneCommand: mainPaneCommand,
                 onAIContextChange: { id in
                     activeAIItemID = id
                 },
                 initialFocusedItemID: mainPanePath,
                 onFocusedItemChange: { mainPanePath = $0 }
             )
+        }
+    }
+
+    private func openInActivePane(_ id: UUID) {
+        if isSplitViewEnabled, isSecondaryPaneActive {
+            secondaryFocusRequest = id
+        } else {
+            mainFocusRequest = id
+        }
+    }
+
+    private func sendToActivePane(_ command: PaneCommand) {
+        if isSplitViewEnabled, isSecondaryPaneActive {
+            secondaryPaneCommand = command
+        } else {
+            mainPaneCommand = command
         }
     }
 
@@ -2984,6 +3494,42 @@ enum WorkspacePanelStyle {
     static let trafficLightsWidth: CGFloat = 78
     static let cornerRadius: CGFloat = 10
 
+}
+
+/// The draggable line between the two editor panes in split view.
+private struct SplitPaneDivider: View {
+    static let coordinateSpaceName = "editorSplit"
+    let onDrag: (CGFloat) -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.12))
+            .frame(width: 1)
+            .frame(maxHeight: .infinity)
+            .overlay {
+                // A wider, invisible grab area around the 1pt line.
+                Color.clear
+                    .frame(width: 9)
+                    .contentShape(Rectangle())
+                    .onHover { hovering in
+                        guard hovering != isHovering else { return }
+                        isHovering = hovering
+                        if hovering {
+                            NSCursor.resizeLeftRight.push()
+                        } else {
+                            NSCursor.pop()
+                        }
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 1, coordinateSpace: .named(Self.coordinateSpaceName))
+                            .onChanged { value in
+                                onDrag(value.location.x)
+                            }
+                    )
+            }
+            .zIndex(1)
+    }
 }
 
 /// Caps its child's width without stretching shorter content (unlike `.frame(maxWidth:)`).
@@ -3509,7 +4055,9 @@ struct SpotlightSearchView: View {
     @State private var query = ""
     @State private var selectedIndex = 0
     @FocusState private var isSearchFocused: Bool
+    @AppStorage("subnote.recentSearches") private var recentSearchesStorage = ""
     @Environment(\.colorScheme) private var colorScheme
+    private static let maximumRecentSearches = 8
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -3536,12 +4084,13 @@ struct SpotlightSearchView: View {
         }
         .background(
             SearchKeyboardMonitor(
-                resultCount: results.count,
+                resultCount: isShowingRecentSearches ? recentSearches.count : results.count,
                 onMoveUp: {
                     selectedIndex = max(0, selectedIndex - 1)
                 },
                 onMoveDown: {
-                    selectedIndex = min(max(results.count - 1, 0), selectedIndex + 1)
+                    let count = isShowingRecentSearches ? recentSearches.count : results.count
+                    selectedIndex = min(max(count - 1, 0), selectedIndex + 1)
                 },
                 onOpenSelected: {
                     openSelectedResult()
@@ -3568,7 +4117,7 @@ struct SpotlightSearchView: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 24)
 
-            TextField("Search notes", text: $query)
+            TextField("Jump to note", text: $query)
                 .textFieldStyle(.plain)
                 .font(.system(size: 22, weight: .regular))
                 .focused($isSearchFocused)
@@ -3596,7 +4145,9 @@ struct SpotlightSearchView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    if results.isEmpty {
+                    if isShowingRecentSearches {
+                        recentSearchList
+                    } else if results.isEmpty {
                         emptyState
                     } else {
                         ForEach(Array(results.enumerated()), id: \.element.id) { index, result in
@@ -3604,7 +4155,7 @@ struct SpotlightSearchView: View {
                                 result: result,
                                 isSelected: index == selectedIndex,
                                 onOpen: {
-                                    onOpenItem(result.id)
+                                    openResult(result.id)
                                 }
                             )
                             .id(result.id)
@@ -3614,7 +4165,7 @@ struct SpotlightSearchView: View {
                 .padding(8)
             }
             .onChange(of: selectedIndex) { _, index in
-                guard results.indices.contains(index) else { return }
+                guard !isShowingRecentSearches, results.indices.contains(index) else { return }
                 withAnimation(.easeOut(duration: 0.12)) {
                     proxy.scrollTo(results[index].id, anchor: .center)
                 }
@@ -3627,7 +4178,7 @@ struct SpotlightSearchView: View {
             Image(systemName: "doc.text.magnifyingglass")
                 .font(.system(size: 28))
                 .foregroundStyle(.tertiary)
-            Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Start typing to search notes" : "No matching notes")
+            Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Start typing to jump to a note" : "No matching notes")
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(.secondary)
         }
@@ -3635,14 +4186,94 @@ struct SpotlightSearchView: View {
         .padding(.top, 96)
     }
 
+    private var recentSearchList: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text("Recent Searches")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Clear") {
+                    recentSearchesStorage = ""
+                    selectedIndex = 0
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+
+            ForEach(Array(recentSearches.enumerated()), id: \.offset) { index, recent in
+                Button {
+                    query = recent
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24)
+                        Text(recent)
+                            .font(.system(size: 14))
+                            .lineLimit(1)
+                        Spacer(minLength: 12)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        index == selectedIndex ? Color.accentColor.opacity(colorScheme == .dark ? 0.26 : 0.18) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 8)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isShowingRecentSearches: Bool {
+        trimmedQuery.isEmpty && !recentSearches.isEmpty
+    }
+
+    private var recentSearches: [String] {
+        recentSearchesStorage
+            .split(separator: "\n")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+    }
+
+    private func rememberSearch(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var recents = recentSearches.filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }
+        recents.insert(trimmed, at: 0)
+        recentSearchesStorage = recents.prefix(Self.maximumRecentSearches).joined(separator: "\n")
+    }
+
     private var results: [OutlineSearchResult] {
         store.searchResults(matching: query)
     }
 
+    private func openResult(_ id: UUID) {
+        rememberSearch(query)
+        onOpenItem(id)
+    }
+
     private func openSelectedResult() {
+        if isShowingRecentSearches {
+            let recents = recentSearches
+            guard recents.indices.contains(selectedIndex) else { return }
+            query = recents[selectedIndex]
+            return
+        }
         guard !results.isEmpty else { return }
         let index = results.indices.contains(selectedIndex) ? selectedIndex : results.startIndex
-        onOpenItem(results[index].id)
+        openResult(results[index].id)
     }
 }
 
@@ -3786,12 +4417,26 @@ struct TagSidebar: View {
 
     @State private var paneID = UUID()
     @State private var editingItemID: UUID?
+    @State private var selectedItemIDs = Set<UUID>()
+    @State private var rowFrames: [UUID: CGRect] = [:]
+    @State private var selectionDragStart: CGPoint?
+    @State private var selectionDragCurrent: CGPoint?
+    @State private var isShowingDeleteSelectionConfirmation = false
+    @State private var pendingDeleteItemIDs = Set<UUID>()
+    @State private var draggedProjectID: String?
+    @State private var projectDropTarget: ProjectDropTarget?
+    @State private var draggedTaskID: UUID?
+    @State private var taskDropTarget: OutlineDropTarget?
     @AppStorage("subnote.hideDone.tasks") private var hidesCompletedItems = false
     @AppStorage("subnote.groupByProject.tasks") private var groupsByProject = true
     @AppStorage("subnote.collapsedProjects.tasks") private var collapsedProjectsStorage = ""
     @AppStorage("subnote.collapsedTodoItems.tasks") private var collapsedTodoItemsStorage = ""
+    @AppStorage("subnote.projectOrder.tasks") private var projectOrderStorage = ""
     @State private var isTaskOptionsPresented = false
     @Environment(\.colorScheme) private var colorScheme
+
+    private static let selectionCoordinateSpace = "taskSelection"
+    private static let noProjectSectionID = "no-project"
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -3808,42 +4453,192 @@ struct TagSidebar: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    if groupsByProject {
-                        ForEach(projectSections, id: \.id) { section in
-                            let isCollapsed = collapsedProjectIDs.contains(section.id)
-                            ProjectSectionHeader(
-                                title: section.title,
-                                count: section.items.count,
-                                isCollapsed: isCollapsed
-                            ) {
-                                if NSEvent.modifierFlags.contains(.option), let projectID = section.projectID {
-                                    editingItemID = nil
-                                    onOpenItem(projectID)
-                                } else {
-                                    toggleProjectCollapsed(section.id)
-                                }
-                            }
-                            if !isCollapsed {
-                                ForEach(section.items) { item in
-                                    todoRow(for: item, showsProjectTitle: false, extraIndent: 18)
-                                }
-                            }
-                        }
-                    } else {
-                        ForEach(items) { item in
-                            todoRow(for: item, showsProjectTitle: true)
+            GeometryReader { scrollProxy in
+                ScrollView {
+                    ZStack(alignment: .topLeading) {
+                        taskList
+                            .padding(14)
+
+                        if let selectionRectangle {
+                            Rectangle()
+                                .fill(Color.accentColor.opacity(0.12))
+                                .overlay(
+                                    Rectangle()
+                                        .stroke(Color.accentColor.opacity(0.7), lineWidth: 1)
+                                )
+                                .frame(width: selectionRectangle.width, height: selectionRectangle.height)
+                                .position(x: selectionRectangle.midX, y: selectionRectangle.midY)
+                                .allowsHitTesting(false)
                         }
                     }
+                    .frame(maxWidth: .infinity, minHeight: scrollProxy.size.height, alignment: .topLeading)
+                    .background(
+                        // The selection rectangle only starts with ⌘ held, from anywhere in
+                        // the list; plain drags are left for reordering projects.
+                        CommandSelectionDragMonitor(
+                            paneID: paneID,
+                            onDrag: { location in
+                                updateSelectionDrag(current: location)
+                            },
+                            onSelect: { ids in
+                                selectedItemIDs = ids
+                            },
+                            onEnd: { ids in
+                                selectionDragStart = nil
+                                selectionDragCurrent = nil
+                                selectedItemIDs = ids
+                                editingItemID = nil
+                                // Re-apply after the mouse-up so a row's ⌘-click
+                                // handler can't change the selection.
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                    selectedItemIDs = ids
+                                    editingItemID = nil
+                                }
+                            }
+                        )
+                    )
+                    .coordinateSpace(name: Self.selectionCoordinateSpace)
+                    .onPreferenceChange(RowFramePreferenceKey.self) { frames in
+                        rowFrames = frames
+                    }
                 }
-                .padding(14)
             }
         }
         .surfaceBackground(.tasks)
+        .overlay {
+            ZStack {
+                SelectionClearMouseMonitor(
+                    hasSelection: !selectedItemIDs.isEmpty,
+                    isDraggingSelection: selectionDragStart != nil,
+                    onMouseDown: {
+                        clearSelection()
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                RowKeyboardMonitor(
+                    paneID: paneID,
+                    editingItemID: $editingItemID,
+                    selectedItemIDs: $selectedItemIDs,
+                    isOutlineEmpty: false,
+                    onMoveUp: { id in
+                        if let previousID = previousItem(before: id) {
+                            editingItemID = previousID
+                        }
+                    },
+                    onMoveDown: { id in
+                        if let nextID = nextItem(after: id) {
+                            editingItemID = nextID
+                        }
+                    },
+                    onDeleteIfEmpty: { id in
+                        deleteIfEmpty(id)
+                    },
+                    onDeleteSelection: {
+                        requestDeleteSelection()
+                    },
+                    onDeleteRows: {
+                        deleteSelectedOrEditingRows()
+                    },
+                    onCopyOutline: {
+                        copySelectedTasks()
+                    },
+                    onCutOutline: {
+                        cutSelectedTasks()
+                    },
+                    onPasteOutline: {
+                        false
+                    },
+                    onToggleCompleteSelection: {
+                        store.toggleComplete(selectedRootItemIDsInOrder)
+                    },
+                    onIndentSelection: {
+                        indentTaskItems(selectedRootItemIDsInOrder)
+                    },
+                    onOutdentSelection: {
+                        outdentTaskItems(selectedRootItemIDsInOrder)
+                    },
+                    onClearSelection: {
+                        clearSelection()
+                    }
+                )
+                .frame(width: 0, height: 0)
+
+                DropStateMouseUpMonitor(
+                    isActive: draggedProjectID != nil || projectDropTarget != nil
+                        || draggedTaskID != nil || taskDropTarget != nil,
+                    onMouseUp: {
+                        draggedProjectID = nil
+                        projectDropTarget = nil
+                        if draggedTaskID != nil {
+                            OutlineDragSession.activeItemID = nil
+                        }
+                        draggedTaskID = nil
+                        taskDropTarget = nil
+                    }
+                )
+                .frame(width: 0, height: 0)
+            }
+        }
+        .alert("Delete selected tasks?", isPresented: $isShowingDeleteSelectionConfirmation) {
+            Button("Cancel", role: .cancel) {
+                pendingDeleteItemIDs = []
+            }
+            Button("Delete", role: .destructive) {
+                deletePendingSelection()
+            }
+        } message: {
+            Text("This will delete \(pendingDeleteItemIDs.count) selected tasks and their sub-notes.")
+        }
         .onAppear {
             if selectedTag == nil {
                 selectedTag = "i"
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var taskList: some View {
+        LazyVStack(alignment: .leading, spacing: 0) {
+            if groupsByProject {
+                ForEach(projectSections, id: \.id) { section in
+                    let isCollapsed = collapsedProjectIDs.contains(section.id)
+                    ProjectSectionHeader(
+                        title: section.title,
+                        count: section.items.count,
+                        isCollapsed: isCollapsed,
+                        dropPlacement: projectDropTarget?.id == section.id ? projectDropTarget?.placement : nil
+                    ) {
+                        if NSEvent.modifierFlags.contains(.option), let projectID = section.projectID {
+                            editingItemID = nil
+                            onOpenItem(projectID)
+                        } else {
+                            toggleProjectCollapsed(section.id)
+                        }
+                    }
+                    .onDrag {
+                        beginProjectDrag(section.id)
+                    }
+                    .onDrop(
+                        of: [UTType.plainText],
+                        delegate: ProjectSectionDropDelegate(
+                            sectionID: section.id,
+                            draggedProjectID: $draggedProjectID,
+                            dropTarget: $projectDropTarget,
+                            onReorder: reorderProject
+                        )
+                    )
+
+                    if !isCollapsed {
+                        ForEach(section.items) { item in
+                            todoRow(for: item, showsProjectTitle: false, extraIndent: 18)
+                        }
+                    }
+                }
+            } else {
+                ForEach(items) { item in
+                    todoRow(for: item, showsProjectTitle: true)
+                }
             }
         }
     }
@@ -3894,7 +4689,7 @@ struct TagSidebar: View {
             },
             showsProjectTitle: showsProjectTitle,
             extraIndent: extraIndent,
-            hasChildren: item.isFromTodoNode && store.childCount(for: item.id) > 0,
+            hasChildren: isHierarchical(item) && store.childCount(for: item.id) > 0,
             isCollapsed: collapsedTodoItemIDs.contains(item.id),
             onToggleCollapsed: {
                 toggleTodoItemCollapsed(item.id)
@@ -3902,6 +4697,48 @@ struct TagSidebar: View {
             onOptionOpen: {
                 editingItemID = nil
                 onOpenItem(item.id)
+            },
+            isSelected: selectedItemIDs.contains(item.id),
+            onToggleSelection: {
+                toggleRowSelection(item.id)
+            },
+            onIndent: {
+                indentTaskItems([item.id])
+                editingItemID = item.id
+            },
+            onOutdent: {
+                outdentTaskItems([item.id])
+                editingItemID = item.id
+            },
+            dropPlacement: taskDropTarget?.id == item.id ? taskDropTarget?.placement : nil,
+            onBeginDrag: {
+                beginTaskDrag(item.id)
+            }
+        )
+        .onDrop(
+            of: outlineItemDropTypes,
+            delegate: OutlineRowDropDelegate(
+                targetID: item.id,
+                activeDropTarget: $taskDropTarget,
+                draggedItemID: $draggedTaskID,
+                onMoveDrop: { draggedID, placement in
+                    moveTask(draggedID, to: placement, relativeTo: item)
+                },
+                canAcceptDrop: { draggedID in
+                    store.canMove(draggedID, relativeTo: item.id)
+                },
+                rowHeight: rowFrames[item.id]?.height ?? 28,
+                // Tagged notes are a flat list; dropping into one would hide
+                // the dropped task, so only tree rows take children.
+                allowsChildDrop: isHierarchical(item)
+            )
+        )
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: RowFramePreferenceKey.self,
+                    value: [item.id: proxy.frame(in: .named(Self.selectionCoordinateSpace))]
+                )
             }
         )
     }
@@ -3943,20 +4780,26 @@ struct TagSidebar: View {
         }
     }
 
+    /// Rows shown as a tree (TODO-node and Inbox/Later tasks) that can be
+    /// collapsed, rather than tagged notes shown as a flat list.
+    private func isHierarchical(_ item: TaggedOutlineItem) -> Bool {
+        item.isFromTodoNode || isBucketItem(item)
+    }
+
     private var items: [TaggedOutlineItem] {
         let taskItems = allTaskItems
         let collapsedTodoIDs = collapsedTodoItemIDs
-        let todoParentByID = Dictionary(
-            taskItems.filter(\.isFromTodoNode).map { ($0.id, $0.parentID) },
+        let treeParentByID = Dictionary(
+            taskItems.filter(isHierarchical).map { ($0.id, $0.parentID) },
             uniquingKeysWith: { first, _ in first }
         )
         return taskItems.filter { item in
             if hidesCompletedItems, store.isComplete(item.id) {
                 return false
             }
-            if item.isFromTodoNode, !collapsedTodoIDs.isEmpty {
+            if isHierarchical(item), !collapsedTodoIDs.isEmpty {
                 var ancestorID = item.parentID
-                while let currentID = ancestorID, let nextID = todoParentByID[currentID] {
+                while let currentID = ancestorID, let nextID = treeParentByID[currentID] {
                     if collapsedTodoIDs.contains(currentID) {
                         return false
                     }
@@ -3965,6 +4808,10 @@ struct TagSidebar: View {
             }
             return true
         }
+    }
+
+    private var projectOrder: [String] {
+        projectOrderStorage.split(separator: "\n").map(String.init)
     }
 
     private var projectSections: [(id: String, title: String, projectID: UUID?, items: [TaggedOutlineItem])] {
@@ -3976,8 +4823,25 @@ struct TagSidebar: View {
             }
             grouped[item.projectTitle, default: []].append(item)
         }
+        // Projects the user dragged into place keep that order; others follow
+        // alphabetically.
+        let orderIndex = Dictionary(
+            projectOrder.enumerated().map { ($0.element, $0.offset) },
+            uniquingKeysWith: { first, _ in first }
+        )
         let projects = order.compactMap { $0 }
-            .sorted { titleHidingSidebarMarkers($0).localizedCaseInsensitiveCompare(titleHidingSidebarMarkers($1)) == .orderedAscending }
+            .sorted { lhs, rhs in
+                switch (orderIndex["project:" + lhs], orderIndex["project:" + rhs]) {
+                case let (lhsIndex?, rhsIndex?):
+                    return lhsIndex < rhsIndex
+                case (.some, nil):
+                    return true
+                case (nil, .some):
+                    return false
+                case (nil, nil):
+                    return titleHidingSidebarMarkers(lhs).localizedCaseInsensitiveCompare(titleHidingSidebarMarkers(rhs)) == .orderedAscending
+                }
+            }
         var sections: [(id: String, title: String, projectID: UUID?, items: [TaggedOutlineItem])] = projects.map { project in
             let projectItems = grouped[project] ?? []
             return (
@@ -3989,9 +4853,77 @@ struct TagSidebar: View {
             )
         }
         if let unassigned = grouped[nil], !unassigned.isEmpty {
-            sections.append((id: "no-project", title: "No Project", projectID: nil, items: unassigned))
+            sections.append((id: Self.noProjectSectionID, title: "No Project", projectID: nil, items: unassigned))
         }
         return sections
+    }
+
+    private func beginTaskDrag(_ id: UUID) -> NSItemProvider {
+        editingItemID = nil
+        selectedItemIDs = []
+        taskDropTarget = nil
+        draggedTaskID = id
+        OutlineDragSession.activeItemID = id
+        return outlineItemDragProvider(for: id)
+    }
+
+    /// Moves a dragged task next to (or into) the task it was dropped on.
+    private func moveTask(_ draggedID: UUID, to placement: OutlineDropPlacement, relativeTo target: TaggedOutlineItem) {
+        draggedTaskID = nil
+        taskDropTarget = nil
+        guard store.canMove(draggedID, relativeTo: target.id) else { return }
+
+        // The "after" line of an expanded task with sub-tasks sits between it
+        // and its first sub-task, so drop there instead of after the subtree.
+        let dropsAsFirstChild = placement == .after
+            && isHierarchical(target)
+            && store.childCount(for: target.id) > 0
+            && !collapsedTodoItemIDs.contains(target.id)
+            && nextItem(after: target.id).map { store.parentID(for: $0) == target.id } == true
+
+        let didMove: Bool
+        if dropsAsFirstChild {
+            didMove = store.move(draggedID, to: OutlineItemLocation(parentID: target.id, index: 0))
+        } else {
+            didMove = store.move(draggedID, to: placement, relativeTo: target.id)
+        }
+        guard didMove else { return }
+        if placement == .child || dropsAsFirstChild {
+            expandTodoItems([target.id])
+        }
+        selectedItemIDs = []
+        editingItemID = nil
+    }
+
+    private func beginProjectDrag(_ sectionID: String) -> NSItemProvider {
+        editingItemID = nil
+        selectedItemIDs = []
+        projectDropTarget = nil
+        draggedProjectID = sectionID
+        return NSItemProvider(object: sectionID as NSString)
+    }
+
+    /// Moves the dragged project before or after the project it was dropped on.
+    private func reorderProject(_ draggedID: String, onto targetID: String, placement: OutlineDropPlacement) {
+        guard draggedID != targetID, draggedID != Self.noProjectSectionID else { return }
+        var ids = projectSections.map(\.id).filter { $0 != Self.noProjectSectionID }
+        guard let fromIndex = ids.firstIndex(of: draggedID) else { return }
+        ids.remove(at: fromIndex)
+
+        let insertIndex: Int
+        if targetID == Self.noProjectSectionID {
+            insertIndex = ids.endIndex
+        } else if let targetIndex = ids.firstIndex(of: targetID) {
+            insertIndex = placement == .before ? targetIndex : ids.index(after: targetIndex)
+        } else {
+            return
+        }
+        ids.insert(draggedID, at: insertIndex)
+
+        // Keep the saved position of projects that are hidden right now.
+        let shownIDs = Set(ids)
+        let hiddenIDs = projectOrder.filter { !shownIDs.contains($0) }
+        projectOrderStorage = (ids + hiddenIDs).joined(separator: "\n")
     }
 
     private var displayedItems: [TaggedOutlineItem] {
@@ -4013,6 +4945,13 @@ struct TagSidebar: View {
         } else {
             ids.insert(id)
         }
+        collapsedTodoItemsStorage = ids.map(\.uuidString).sorted().joined(separator: "\n")
+    }
+
+    private func expandTodoItems(_ idsToExpand: Set<UUID>) {
+        var ids = collapsedTodoItemIDs
+        guard !ids.isDisjoint(with: idsToExpand) else { return }
+        ids.subtract(idsToExpand)
         collapsedTodoItemsStorage = ids.map(\.uuidString).sorted().joined(separator: "\n")
     }
 
@@ -4038,6 +4977,137 @@ struct TagSidebar: View {
         guard let bucketTitle = item.path.first else { return false }
         return bucketTitle.compare(inboxTaskTitle, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
             || bucketTitle.compare(laterTaskTitle, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+    }
+
+    // MARK: Indent / outdent
+
+    private func indentTaskItems(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        let newParentIDs = store.indentItems(ids, skippingCompleted: hidesCompletedItems)
+        expandTodoItems(newParentIDs)
+    }
+
+    private func outdentTaskItems(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        // Moving a task out of Inbox/Later or a TODO node would drop it from
+        // the task list, so those stay put.
+        let blockedParentIDs = Set(ids.compactMap { store.parentID(for: $0) }.filter { store.isTaskContainer($0) })
+        store.outdentItems(ids, blockedParentIDs: blockedParentIDs)
+    }
+
+    // MARK: Selection
+
+    private func toggleRowSelection(_ id: UUID) {
+        // The mouse-up that ends a ⌘-drag selection isn't a ⌘-click.
+        if CommandSelectionDragMonitor.didJustEndDrag { return }
+        if selectedItemIDs.isEmpty, let editingItemID, editingItemID != id,
+           displayedItems.contains(where: { $0.id == editingItemID }) {
+            selectedItemIDs.insert(editingItemID)
+        }
+
+        if selectedItemIDs.contains(id) {
+            selectedItemIDs.remove(id)
+        } else {
+            selectedItemIDs.insert(id)
+        }
+        editingItemID = nil
+    }
+
+    private func clearSelection() {
+        if !selectedItemIDs.isEmpty {
+            selectedItemIDs = []
+        }
+    }
+
+    /// Selected tasks that are not inside another selected task, in list order.
+    private var selectedRootItemIDsInOrder: [UUID] {
+        displayedItems.map(\.id).filter { id in
+            guard selectedItemIDs.contains(id) else { return false }
+            var ancestorID = store.parentID(for: id)
+            while let currentID = ancestorID {
+                if selectedItemIDs.contains(currentID) {
+                    return false
+                }
+                ancestorID = store.parentID(for: currentID)
+            }
+            return true
+        }
+    }
+
+    /// The first point reported by the ⌘-drag monitor is where the drag started.
+    private func updateSelectionDrag(current: CGPoint) {
+        if selectionDragStart == nil {
+            // ⌘-drags never start a task or project drag, so a leftover drag
+            // flag must not block the selection.
+            selectionDragStart = current
+            editingItemID = nil
+        }
+
+        selectionDragCurrent = current
+        // The ⌘-drag monitor reports the covered rows itself.
+    }
+
+    private var selectionRectangle: CGRect? {
+        guard let selectionDragStart, let selectionDragCurrent else { return nil }
+        let width = abs(selectionDragCurrent.x - selectionDragStart.x)
+        let height = abs(selectionDragCurrent.y - selectionDragStart.y)
+        guard width > 1 || height > 1 else { return nil }
+        return CGRect(
+            x: min(selectionDragStart.x, selectionDragCurrent.x),
+            y: min(selectionDragStart.y, selectionDragCurrent.y),
+            width: width,
+            height: height
+        )
+    }
+
+    private func requestDeleteSelection() {
+        guard !selectedItemIDs.isEmpty else { return }
+        pendingDeleteItemIDs = selectedItemIDs
+        if selectedItemIDs.count == 1 {
+            deletePendingSelection()
+        } else {
+            isShowingDeleteSelectionConfirmation = true
+        }
+    }
+
+    private func deleteSelectedOrEditingRows() -> Bool {
+        let ids = selectedItemIDs.isEmpty ? Set([editingItemID].compactMap { $0 }) : selectedItemIDs
+        guard !ids.isEmpty else { return false }
+        store.removeItems(with: ids, actionName: ids.count == 1 ? "Delete Task" : "Delete Tasks")
+        selectedItemIDs = []
+        editingItemID = nil
+        return true
+    }
+
+    private func deletePendingSelection() {
+        let removedIDs = pendingDeleteItemIDs
+        store.removeItems(with: removedIDs, actionName: removedIDs.count == 1 ? "Delete Task" : "Delete Tasks")
+        selectedItemIDs = []
+        pendingDeleteItemIDs = []
+        editingItemID = nil
+    }
+
+    private func copySelectedTasks() -> Bool {
+        let ids: Set<UUID>
+        if !selectedItemIDs.isEmpty {
+            ids = selectedItemIDs
+        } else if let editingItemID {
+            ids = [editingItemID]
+        } else {
+            return false
+        }
+        let copiedItems = store.copyableItems(for: ids)
+        guard !copiedItems.isEmpty else { return false }
+        return copyOutlineItemsToPasteboard(copiedItems)
+    }
+
+    private func cutSelectedTasks() -> Bool {
+        guard !selectedItemIDs.isEmpty, copySelectedTasks() else { return false }
+        let cutIDs = selectedItemIDs
+        store.removeItems(with: cutIDs, actionName: cutIDs.count == 1 ? "Cut Task" : "Cut Tasks")
+        selectedItemIDs = []
+        editingItemID = nil
+        return true
     }
 
     private func deleteIfEmpty(_ id: UUID) -> Bool {
@@ -4072,6 +5142,68 @@ struct TagSidebar: View {
     }
 }
 
+struct ProjectDropTarget: Equatable {
+    let id: String
+    let placement: OutlineDropPlacement
+}
+
+/// Drop target on a task-sidebar project header, for reordering projects.
+private struct ProjectSectionDropDelegate: DropDelegate {
+    let sectionID: String
+    @Binding var draggedProjectID: String?
+    @Binding var dropTarget: ProjectDropTarget?
+    let onReorder: (String, String, OutlineDropPlacement) -> Void
+
+    func validateDrop(info: DropInfo) -> Bool {
+        draggedProjectID != nil
+    }
+
+    func dropEntered(info: DropInfo) {
+        updateDropTarget(for: info)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard let draggedProjectID, draggedProjectID != sectionID else {
+            clearDropTarget()
+            return DropProposal(operation: draggedProjectID == nil ? .cancel : .forbidden)
+        }
+        updateDropTarget(for: info)
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        clearDropTarget()
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let placement = placement(for: info)
+        let draggedID = draggedProjectID
+        draggedProjectID = nil
+        dropTarget = nil
+        guard let draggedID, draggedID != sectionID else { return false }
+        onReorder(draggedID, sectionID, placement)
+        return true
+    }
+
+    private func updateDropTarget(for info: DropInfo) {
+        guard let draggedProjectID, draggedProjectID != sectionID else {
+            clearDropTarget()
+            return
+        }
+        dropTarget = ProjectDropTarget(id: sectionID, placement: placement(for: info))
+    }
+
+    private func clearDropTarget() {
+        if dropTarget?.id == sectionID {
+            dropTarget = nil
+        }
+    }
+
+    private func placement(for info: DropInfo) -> OutlineDropPlacement {
+        info.location.y < 14 ? .before : .after
+    }
+}
+
 struct FilterChip: View {
     let title: String
     let isSelected: Bool
@@ -4095,6 +5227,7 @@ struct ProjectSectionHeader: View {
     let title: String
     let count: Int
     let isCollapsed: Bool
+    var dropPlacement: OutlineDropPlacement? = nil
     let onToggle: () -> Void
 
     var body: some View {
@@ -4106,8 +5239,9 @@ struct ProjectSectionHeader: View {
                     .rotationEffect(.degrees(isCollapsed ? 0 : 90))
                     .frame(width: 28, height: 26)
                 Text(title)
-                    .font(.system(size: 16))
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 16, weight: .semibold))
+                    // Dark gray (light gray in dark mode) so the project reads quieter than its tasks.
+                    .foregroundStyle(Color.primary.opacity(0.72))
                     .lineLimit(1)
                 if isCollapsed {
                     Text("\(count)")
@@ -4124,7 +5258,15 @@ struct ProjectSectionHeader: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(isCollapsed ? "Expand project (⌥-click to open)" : "Collapse project (⌥-click to open)")
+        .overlay(alignment: dropPlacement == .before ? .top : .bottom) {
+            if dropPlacement != nil {
+                Rectangle()
+                    .fill(Color.accentColor)
+                    .frame(height: 2)
+                    .padding(.leading, 8)
+            }
+        }
+        .help(isCollapsed ? "Expand project (⌥-click to open, drag to reorder)" : "Collapse project (⌥-click to open, drag to reorder)")
     }
 }
 
@@ -4148,15 +5290,23 @@ struct TaggedTodoRow: View {
     var isCollapsed = false
     var onToggleCollapsed: (() -> Void)? = nil
     var onOptionOpen: (() -> Void)? = nil
+    var isSelected = false
+    var onToggleSelection: (() -> Void)? = nil
+    var onIndent: () -> Void = {}
+    var onOutdent: () -> Void = {}
+    var dropPlacement: OutlineDropPlacement? = nil
+    var onBeginDrag: () -> NSItemProvider = { NSItemProvider() }
 
     var body: some View {
         let displayProjectTitle = showsProjectTitle ? item.projectTitle.map(titleHidingSidebarMarkers) : nil
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
-                if item.isFromTodoNode && hasChildren {
+                if hasChildren {
                     Button {
-                        if NSEvent.modifierFlags.contains(.option) {
+                        if NSEvent.modifierFlags.contains(.command), let onToggleSelection {
+                            onToggleSelection()
+                        } else if NSEvent.modifierFlags.contains(.option) {
                             (onOptionOpen ?? onOpen)()
                         } else {
                             onToggleCollapsed?()
@@ -4170,9 +5320,16 @@ struct TaggedTodoRow: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help(isCollapsed ? "Expand (⌥-click to open)" : "Collapse (⌥-click to open)")
+                    .onDrag(onBeginDrag)
+                    .help(isCollapsed ? "Expand (⌥-click to open, drag to move)" : "Collapse (⌥-click to open, drag to move)")
                 } else {
-                    Button(action: onOpen) {
+                    Button {
+                        if NSEvent.modifierFlags.contains(.command), let onToggleSelection {
+                            onToggleSelection()
+                        } else {
+                            onOpen()
+                        }
+                    } label: {
                         Image(systemName: "circle.fill")
                             .font(.system(size: 6))
                             .foregroundStyle(.secondary)
@@ -4180,7 +5337,8 @@ struct TaggedTodoRow: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("Open note")
+                    .onDrag(onBeginDrag)
+                    .help("Open note (drag to move)")
                 }
 
                 OutlineTextField(
@@ -4192,12 +5350,13 @@ struct TaggedTodoRow: View {
                     onMoveDown: onMoveDown,
                     onCreateRow: onCreateRow,
                     onPasteOutline: onPasteOutline,
-                    onIndent: {},
-                    onOutdent: {},
+                    onIndent: onIndent,
+                    onOutdent: onOutdent,
                     onToggleComplete: onToggleComplete,
                     onDeleteIfEmpty: onDeleteIfEmpty,
                     onOptionFocus: onOptionOpen ?? onOpen,
                     onBeginEditing: {},
+                    onCommandSelect: onToggleSelection,
                     wrapsText: true,
                     isComplete: isComplete
                 )
@@ -4220,7 +5379,20 @@ struct TaggedTodoRow: View {
         .padding(.horizontal, 8)
         .padding(.leading, CGFloat(item.depth) * 18 + extraIndent)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 4)
+                .fill(isSelected || dropPlacement == .child ? Color.accentColor.opacity(0.18) : Color.clear)
+        )
+        .overlay(alignment: dropPlacement == .before ? .top : .bottom) {
+            if dropPlacement == .before || dropPlacement == .after {
+                Rectangle()
+                    .fill(Color.accentColor)
+                    .frame(height: 2)
+                    .padding(.leading, CGFloat(item.depth) * 18 + extraIndent + 36)
+            }
+        }
         .contentShape(Rectangle())
+        .onDrag(onBeginDrag)
     }
 }
 
@@ -4232,6 +5404,7 @@ struct OutlineRow: View {
     let childCount: Int
     let isComplete: Bool
     let isSelected: Bool
+    let findHighlight: FindHighlight?
     @Binding var editingItemID: UUID?
     @Binding var activeDropTarget: OutlineDropTarget?
     @Binding var draggedItemID: UUID?
@@ -4254,6 +5427,8 @@ struct OutlineRow: View {
 
     var body: some View {
         let isEditing = editingItemID == item.id
+        // Show the whole note while it is edited or holds a find match.
+        let showsFullText = isEditing || findHighlight != nil
 
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .top, spacing: 0) {
@@ -4301,10 +5476,11 @@ struct OutlineRow: View {
                     onOptionFocus: onFocus,
                     onBeginEditing: onRowInteraction,
                     onCommandSelect: onToggleSelection,
-                    wrapsText: isEditing,
-                    isComplete: isComplete
+                    wrapsText: showsFullText,
+                    isComplete: isComplete,
+                    findHighlight: findHighlight
                 )
-                .frame(minHeight: 34, maxHeight: isEditing ? nil : 34)
+                .frame(minHeight: 34, maxHeight: showsFullText ? nil : 34)
                 .frame(minWidth: 80, maxWidth: .infinity, alignment: .leading)
             }
 
@@ -4401,26 +5577,28 @@ struct OutlineRow: View {
             .padding(.leading, CGFloat(item.depth) * 28 + 42)
     }
 
-    private func itemIDProvider(for id: UUID) -> NSItemProvider {
-        let provider = NSItemProvider(object: id.uuidString as NSString)
-        let data = Data(id.uuidString.utf8)
-        provider.registerDataRepresentation(
-            forTypeIdentifier: outlineItemDragUTType.identifier,
-            visibility: .ownProcess
-        ) { completion in
-            completion(data, nil)
-            return nil
-        }
-        return provider
-    }
-
     private func beginDragProvider(for id: UUID) -> NSItemProvider {
         editingItemID = nil
         activeDropTarget = nil
         draggedItemID = id
         OutlineDragSession.activeItemID = id
-        return itemIDProvider(for: id)
+        return outlineItemDragProvider(for: id)
     }
+}
+
+/// Drag payload for a note, shared by the outline and the Tasks sidebar so a
+/// note can be dropped on either.
+private func outlineItemDragProvider(for id: UUID) -> NSItemProvider {
+    let provider = NSItemProvider(object: id.uuidString as NSString)
+    let data = Data(id.uuidString.utf8)
+    provider.registerDataRepresentation(
+        forTypeIdentifier: outlineItemDragUTType.identifier,
+        visibility: .ownProcess
+    ) { completion in
+        completion(data, nil)
+        return nil
+    }
+    return provider
 }
 
 private struct OutlineRowDropDelegate: DropDelegate {
@@ -4429,6 +5607,8 @@ private struct OutlineRowDropDelegate: DropDelegate {
     @Binding var draggedItemID: UUID?
     let onMoveDrop: (UUID, OutlineDropPlacement) -> Void
     let canAcceptDrop: (UUID) -> Bool
+    var rowHeight: CGFloat = 36
+    var allowsChildDrop = true
 
     func validateDrop(info: DropInfo) -> Bool {
         canDrop(info: info)
@@ -4485,7 +5665,9 @@ private struct OutlineRowDropDelegate: DropDelegate {
     }
 
     private func placement(for info: DropInfo) -> OutlineDropPlacement {
-        let rowHeight: CGFloat = 36
+        guard allowsChildDrop else {
+            return info.location.y < rowHeight / 2 ? .before : .after
+        }
         let topZone = rowHeight * 0.28
         let bottomZone = rowHeight * 0.72
 
@@ -4517,6 +5699,7 @@ struct OutlineTextField: NSViewRepresentable {
     var onCommandSelect: (() -> Void)? = nil
     var wrapsText = false
     let isComplete: Bool
+    var findHighlight: FindHighlight? = nil
 
     func makeNSView(context: Context) -> KeyHandlingTextView {
         let textView = KeyHandlingTextView()
@@ -4681,6 +5864,27 @@ struct OutlineTextField: NSViewRepresentable {
                     range: match.range
                 )
             }
+
+            if let findHighlight, !findHighlight.query.isEmpty {
+                let highlightColor = findHighlight.isCurrent
+                    ? NSColor.systemYellow.withAlphaComponent(0.85)
+                    : NSColor.systemYellow.withAlphaComponent(0.35)
+                var searchRange = NSRange(location: 0, length: text.length)
+                while searchRange.length > 0 {
+                    let found = text.range(
+                        of: findHighlight.query,
+                        options: [.caseInsensitive, .diacriticInsensitive],
+                        range: searchRange
+                    )
+                    guard found.location != NSNotFound, found.length > 0 else { break }
+                    textView.textStorage?.addAttribute(.backgroundColor, value: highlightColor, range: found)
+                    if findHighlight.isCurrent {
+                        textView.textStorage?.addAttribute(.foregroundColor, value: NSColor.black, range: found)
+                    }
+                    let nextLocation = NSMaxRange(found)
+                    searchRange = NSRange(location: nextLocation, length: text.length - nextLocation)
+                }
+            }
         }
     }
 
@@ -4784,6 +5988,7 @@ struct FocusedTitleTextField: NSViewRepresentable {
     @Binding var text: String
     let onBeginEditing: () -> Void
     let onCreateRow: (String) -> Void
+    var onToggleComplete: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> KeyHandlingTextView {
         let textView = KeyHandlingTextView()
@@ -4801,6 +6006,7 @@ struct FocusedTitleTextField: NSViewRepresentable {
         textView.textContainer?.lineBreakMode = .byTruncatingTail
         textView.delegate = context.coordinator
         textView.onCreateRow = onCreateRow
+        textView.onToggleComplete = onToggleComplete
         return textView
     }
 
@@ -4822,6 +6028,7 @@ struct FocusedTitleTextField: NSViewRepresentable {
         }
 
         textView.onCreateRow = onCreateRow
+        textView.onToggleComplete = onToggleComplete
         textView.delegate = context.coordinator
     }
 
@@ -4917,13 +6124,161 @@ struct SelectionClearMouseMonitor: NSViewRepresentable {
                     return event
                 }
 
-                let point = self.convert(event.locationInWindow, from: nil)
-                if self.bounds.contains(point) {
-                    self.onMouseDown?()
-                }
+                // Any plain click in the window ends this list's selection, so
+                // keys like Delete never act on a selection in another pane.
+                self.onMouseDown?()
 
                 return event
             }
+        }
+    }
+}
+
+/// Lets a ⌘-drag that starts anywhere in the pane's scroll area (rows included)
+/// draw the selection rectangle. Once ⌘ is down at mouse-down, the drag events are
+/// consumed so rows don't start text selection or drag-to-reorder. Reported points
+/// are in this view's (flipped) coordinates, which match the SwiftUI space it backs.
+struct CommandSelectionDragMonitor: NSViewRepresentable {
+    /// Rows whose text views carry this pane ID are the ones that get selected.
+    let paneID: UUID
+    let onDrag: (CGPoint) -> Void
+    /// The rows under the rectangle, found from the on-screen row views so the
+    /// selection always matches what the rectangle covers.
+    let onSelect: (Set<UUID>) -> Void
+    let onEnd: (Set<UUID>) -> Void
+
+    /// When the last ⌘-drag selection ended. The mouse-up that ends the drag can
+    /// also reach a row as a ⌘-click; row toggles ignore it for a moment.
+    @MainActor static var lastDragEndTime: TimeInterval = 0
+
+    @MainActor static var didJustEndDrag: Bool {
+        ProcessInfo.processInfo.systemUptime - lastDragEndTime < 0.4
+    }
+
+    func makeNSView(context: Context) -> MonitorView {
+        let view = MonitorView()
+        view.install()
+        return view
+    }
+
+    func updateNSView(_ view: MonitorView, context: Context) {
+        view.paneID = paneID
+        view.onDrag = onDrag
+        view.onSelect = onSelect
+        view.onEnd = onEnd
+    }
+
+    final class MonitorView: NSView {
+        var paneID: UUID?
+        var onDrag: ((CGPoint) -> Void)?
+        var onSelect: ((Set<UUID>) -> Void)?
+        var onEnd: ((Set<UUID>) -> Void)?
+        private var eventMonitor: Any?
+        private var trackingStart: CGPoint?
+        private var trackingStartInWindow: CGPoint?
+        private var isDragging = false
+        private var selectedIDs = Set<UUID>()
+
+        override var isFlipped: Bool { true }
+
+        deinit {
+            if let eventMonitor {
+                NSEvent.removeMonitor(eventMonitor)
+            }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            nil
+        }
+
+        func install() {
+            guard eventMonitor == nil else { return }
+            eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
+                guard let self, event.window === self.window else { return event }
+                return self.handle(event)
+            }
+        }
+
+        private func handle(_ event: NSEvent) -> NSEvent? {
+            switch event.type {
+            case .leftMouseDown:
+                trackingStart = nil
+                trackingStartInWindow = nil
+                isDragging = false
+                selectedIDs = []
+                let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+                if flags == [.command], isInsidePane(event) {
+                    trackingStart = convert(event.locationInWindow, from: nil)
+                    trackingStartInWindow = event.locationInWindow
+                }
+                return event
+
+            case .leftMouseDragged:
+                guard let trackingStart else { return event }
+                let location = convert(event.locationInWindow, from: nil)
+                if !isDragging {
+                    guard hypot(location.x - trackingStart.x, location.y - trackingStart.y) >= 3 else {
+                        return nil
+                    }
+                    isDragging = true
+                    onDrag?(trackingStart)
+                }
+                onDrag?(location)
+                if let trackingStartInWindow {
+                    selectedIDs = rowIDs(betweenWindowY: trackingStartInWindow.y, and: event.locationInWindow.y)
+                    onSelect?(selectedIDs)
+                }
+                return nil
+
+            case .leftMouseUp:
+                let wasDragging = isDragging
+                trackingStart = nil
+                trackingStartInWindow = nil
+                isDragging = false
+                if wasDragging {
+                    CommandSelectionDragMonitor.lastDragEndTime = ProcessInfo.processInfo.systemUptime
+                    onEnd?(selectedIDs)
+                }
+                return event
+
+            default:
+                return event
+            }
+        }
+
+        /// Rows of this pane whose on-screen row text overlaps the vertical span
+        /// between two window y positions (rows span the pane's full width).
+        private func rowIDs(betweenWindowY firstY: CGFloat, and secondY: CGFloat) -> Set<UUID> {
+            guard let paneID, let root = window?.contentView else { return [] }
+            let minY = min(firstY, secondY)
+            let maxY = max(firstY, secondY)
+            var ids = Set<UUID>()
+            func visit(_ view: NSView) {
+                if let textView = view as? KeyHandlingTextView,
+                   textView.paneID == paneID,
+                   let id = textView.representedItemID,
+                   !textView.isHiddenOrHasHiddenAncestor {
+                    let frame = textView.convert(textView.bounds, to: nil)
+                    if frame.minY <= maxY, frame.maxY >= minY {
+                        ids.insert(id)
+                    }
+                }
+                for subview in view.subviews {
+                    visit(subview)
+                }
+            }
+            visit(root)
+            return ids
+        }
+
+        /// The click is within the visible scroll area of this pane, not only over
+        /// the content, so a drag can start in empty space below the last row.
+        private func isInsidePane(_ event: NSEvent) -> Bool {
+            if let scrollView = enclosingScrollView {
+                let point = scrollView.convert(event.locationInWindow, from: nil)
+                return scrollView.bounds.contains(point)
+            }
+            return bounds.contains(convert(event.locationInWindow, from: nil))
         }
     }
 }
@@ -4967,102 +6322,6 @@ struct PaneActivationMouseMonitor: NSViewRepresentable {
                 }
                 return event
             }
-        }
-    }
-}
-
-/// Lets a ⌘-drag that starts anywhere in the pane's scroll area (rows included)
-/// draw the selection rectangle. Once ⌘ is down at mouse-down, the drag events are
-/// consumed so rows don't start text selection or drag-to-reorder. Reported points
-/// are in this view's (flipped) coordinates, which match the SwiftUI space it backs.
-struct CommandSelectionDragMonitor: NSViewRepresentable {
-    let onDrag: (CGPoint) -> Void
-    let onEnd: () -> Void
-
-    func makeNSView(context: Context) -> MonitorView {
-        let view = MonitorView()
-        view.install()
-        return view
-    }
-
-    func updateNSView(_ view: MonitorView, context: Context) {
-        view.onDrag = onDrag
-        view.onEnd = onEnd
-    }
-
-    final class MonitorView: NSView {
-        var onDrag: ((CGPoint) -> Void)?
-        var onEnd: (() -> Void)?
-        private var eventMonitor: Any?
-        private var trackingStart: CGPoint?
-        private var isDragging = false
-
-        override var isFlipped: Bool { true }
-
-        deinit {
-            if let eventMonitor {
-                NSEvent.removeMonitor(eventMonitor)
-            }
-        }
-
-        override func hitTest(_ point: NSPoint) -> NSView? {
-            nil
-        }
-
-        func install() {
-            guard eventMonitor == nil else { return }
-            eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
-                guard let self, event.window === self.window else { return event }
-                return self.handle(event)
-            }
-        }
-
-        private func handle(_ event: NSEvent) -> NSEvent? {
-            switch event.type {
-            case .leftMouseDown:
-                trackingStart = nil
-                isDragging = false
-                let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
-                if flags == [.command], isInsidePane(event) {
-                    trackingStart = convert(event.locationInWindow, from: nil)
-                }
-                return event
-
-            case .leftMouseDragged:
-                guard let trackingStart else { return event }
-                let location = convert(event.locationInWindow, from: nil)
-                if !isDragging {
-                    guard hypot(location.x - trackingStart.x, location.y - trackingStart.y) >= 3 else {
-                        return nil
-                    }
-                    isDragging = true
-                    onDrag?(trackingStart)
-                }
-                onDrag?(location)
-                return nil
-
-            case .leftMouseUp:
-                let wasDragging = isDragging
-                trackingStart = nil
-                isDragging = false
-                if wasDragging {
-                    onEnd?()
-                }
-                return event
-
-            default:
-                return event
-            }
-        }
-
-        /// The click is within the visible scroll area of this pane, not only over
-        /// the content, so a drag can start in empty space below the last row.
-        private func isInsidePane(_ event: NSEvent) -> Bool {
-            if let scrollView = enclosingScrollView {
-                let point = scrollView.convert(event.locationInWindow, from: nil)
-                return scrollView.bounds.contains(point)
-            }
-            return bounds.contains(convert(event.locationInWindow, from: nil))
         }
     }
 }
@@ -5114,6 +6373,132 @@ struct DropStateMouseUpMonitor: NSViewRepresentable {
 
                 return event
             }
+        }
+    }
+}
+
+/// Browser-style back/forward for one editor pane: a two-finger trackpad
+/// swipe (when "Swipe between pages" is on), a three-finger swipe, or the
+/// mouse's back/forward buttons over the pane.
+struct NavigationGestureMonitor: NSViewRepresentable {
+    let canGoBack: Bool
+    let canGoForward: Bool
+    let onBack: () -> Void
+    let onForward: () -> Void
+
+    func makeNSView(context: Context) -> MonitorView {
+        let view = MonitorView()
+        view.install()
+        return view
+    }
+
+    func updateNSView(_ view: MonitorView, context: Context) {
+        view.canGoBack = canGoBack
+        view.canGoForward = canGoForward
+        view.onBack = onBack
+        view.onForward = onForward
+    }
+
+    final class MonitorView: NSView {
+        var canGoBack = false
+        var canGoForward = false
+        var onBack: (() -> Void)?
+        var onForward: (() -> Void)?
+        private var eventMonitor: Any?
+        /// Whether the current scroll gesture may still turn into a page swipe.
+        private var isSwipeCandidate = false
+
+        deinit {
+            if let eventMonitor {
+                NSEvent.removeMonitor(eventMonitor)
+            }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            nil
+        }
+
+        func install() {
+            guard eventMonitor == nil else { return }
+            eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .swipe, .otherMouseDown]) { [weak self] event in
+                guard let self, event.window === self.window, self.containsEvent(event) else {
+                    return event
+                }
+
+                switch event.type {
+                case .otherMouseDown:
+                    // Buttons 4 and 5 on most mice are back and forward.
+                    if event.buttonNumber == 3 {
+                        self.onBack?()
+                        return nil
+                    }
+                    if event.buttonNumber == 4 {
+                        self.onForward?()
+                        return nil
+                    }
+                    return event
+                case .swipe:
+                    if event.deltaX > 0 {
+                        self.onBack?()
+                        return nil
+                    }
+                    if event.deltaX < 0 {
+                        self.onForward?()
+                        return nil
+                    }
+                    return event
+                case .scrollWheel:
+                    return self.handleScroll(event)
+                default:
+                    return event
+                }
+            }
+        }
+
+        private func containsEvent(_ event: NSEvent) -> Bool {
+            let point = convert(event.locationInWindow, from: nil)
+            return bounds.contains(point)
+        }
+
+        private func handleScroll(_ event: NSEvent) -> NSEvent? {
+            if event.phase == .began {
+                isSwipeCandidate = true
+            }
+            guard isSwipeCandidate, event.phase == .began || event.phase == .changed else {
+                return event
+            }
+            let deltaX = event.scrollingDeltaX
+            let deltaY = event.scrollingDeltaY
+            guard deltaX != 0 || deltaY != 0 else { return event }
+            // Decide on the first movement: mostly vertical means a normal scroll.
+            isSwipeCandidate = false
+            guard NSEvent.isSwipeTrackingFromScrollEventsEnabled,
+                  abs(deltaX) > abs(deltaY) * 1.5,
+                  (deltaX > 0 && canGoBack) || (deltaX < 0 && canGoForward)
+            else {
+                return event
+            }
+
+            var direction: CGFloat = 0
+            event.trackSwipeEvent(
+                options: [.lockDirection, .clampGestureAmount],
+                dampenAmountThresholdMin: canGoForward ? -1 : 0,
+                max: canGoBack ? 1 : 0
+            ) { [weak self] gestureAmount, phase, isComplete, _ in
+                if phase == .ended {
+                    direction = gestureAmount
+                } else if phase == .cancelled {
+                    direction = 0
+                }
+                guard isComplete, let self else { return }
+                if direction > 0 {
+                    self.onBack?()
+                } else if direction < 0 {
+                    self.onForward?()
+                }
+                direction = 0
+            }
+            return nil
         }
     }
 }
@@ -5326,7 +6711,7 @@ final class KeyHandlingTextView: NSTextView {
     }
 
     private func isReturn(_ event: NSEvent) -> Bool {
-        event.keyCode == 36
+        event.keyCode == 36 || event.keyCode == 76
     }
 
     private func isUpArrow(_ event: NSEvent) -> Bool {
@@ -5355,6 +6740,10 @@ struct RowKeyboardMonitor: NSViewRepresentable {
     let onCopyOutline: () -> Bool
     let onCutOutline: () -> Bool
     let onPasteOutline: () -> Bool
+    var onToggleCompleteSelection: (() -> Void)? = nil
+    var onIndentSelection: (() -> Void)? = nil
+    var onOutdentSelection: (() -> Void)? = nil
+    var onClearSelection: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> MonitorView {
         let view = MonitorView()
@@ -5363,6 +6752,10 @@ struct RowKeyboardMonitor: NSViewRepresentable {
     }
 
     func updateNSView(_ view: MonitorView, context: Context) {
+        view.onToggleCompleteSelection = onToggleCompleteSelection
+        view.onIndentSelection = onIndentSelection
+        view.onOutdentSelection = onOutdentSelection
+        view.onClearSelection = onClearSelection
         view.paneID = paneID
         view.editingItemID = editingItemID
         view.selectedItemIDs = selectedItemIDs
@@ -5390,12 +6783,24 @@ struct RowKeyboardMonitor: NSViewRepresentable {
         var onCopyOutline: (() -> Bool)?
         var onCutOutline: (() -> Bool)?
         var onPasteOutline: (() -> Bool)?
+        var onToggleCompleteSelection: (() -> Void)?
+        var onIndentSelection: (() -> Void)?
+        var onOutdentSelection: (() -> Void)?
+        var onClearSelection: (() -> Void)?
         private var eventMonitor: Any?
 
         deinit {
             if let eventMonitor {
                 NSEvent.removeMonitor(eventMonitor)
             }
+        }
+
+        /// True while the user types into some text field other than a row
+        /// whose editing ended when rows were selected (e.g. a search field).
+        private var isTypingElsewhere: Bool {
+            guard let firstResponder = self.window?.firstResponder as? NSText else { return false }
+            guard let rowTextView = firstResponder as? KeyHandlingTextView else { return true }
+            return rowTextView.paneID != self.paneID
         }
 
         func install() {
@@ -5409,6 +6814,48 @@ struct RowKeyboardMonitor: NSViewRepresentable {
                 }
 
                 let shortcutFlags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+                let isReturnKey = event.keyCode == 36 || event.keyCode == 76
+                let isDeleteKey = event.keyCode == 51 || event.keyCode == 117
+
+                // Selected rows (⌘-click or drag-select) act as a group. Selecting
+                // rows ends text editing, but the last edited row may still hold
+                // keyboard focus, so handle these before the text view sees them.
+                if !self.selectedItemIDs.isEmpty, !self.isTypingElsewhere {
+                    if isDeleteKey, shortcutFlags.isEmpty || shortcutFlags == [.command] {
+                        self.onDeleteSelection?()
+                        return nil
+                    }
+
+                    if isReturnKey, shortcutFlags == [.command], let onToggleCompleteSelection = self.onToggleCompleteSelection {
+                        onToggleCompleteSelection()
+                        return nil
+                    }
+
+                    if event.keyCode == 48, shortcutFlags.isEmpty, let onIndentSelection = self.onIndentSelection {
+                        onIndentSelection()
+                        return nil
+                    }
+
+                    if event.keyCode == 48, shortcutFlags == [.shift], let onOutdentSelection = self.onOutdentSelection {
+                        onOutdentSelection()
+                        return nil
+                    }
+
+                    if event.keyCode == 53, let onClearSelection = self.onClearSelection {
+                        onClearSelection()
+                        return nil
+                    }
+                }
+
+                // ⌘↩ toggles completion of the row being edited. Handle it here,
+                // ahead of menu key equivalents, so it always reaches the row.
+                if isReturnKey, shortcutFlags == [.command], self.selectedItemIDs.isEmpty,
+                   let firstResponder = self.window?.firstResponder as? KeyHandlingTextView,
+                   firstResponder.paneID == self.paneID,
+                   let onToggleComplete = firstResponder.onToggleComplete {
+                    onToggleComplete()
+                    return nil
+                }
                 if shortcutFlags == [.command], !self.selectedItemIDs.isEmpty {
                     if self.isCutShortcut(event) {
                         return self.onCutOutline?() == true ? nil : event
@@ -5477,13 +6924,6 @@ struct RowKeyboardMonitor: NSViewRepresentable {
 
                     if self.isProjectShortcut(event) {
                         firstResponder.appendProjectMarkerIfNeeded()
-                        return nil
-                    }
-                }
-
-                if event.keyCode == 51 || event.keyCode == 117 {
-                    if self.selectedItemIDs.count > 1 {
-                        self.onDeleteSelection?()
                         return nil
                     }
                 }
@@ -5705,6 +7145,7 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
     let onTogglePinnedSidebar: () -> Void
     let onToggleTaskSidebar: () -> Void
     let onOpenSearch: () -> Void
+    var onPaneCommand: (PaneCommand.Kind) -> Void = { _ in }
     let onOpenAIEditor: () -> Void
 
     func makeNSView(context: Context) -> ReceiverView {
@@ -5714,6 +7155,7 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
         view.onTogglePinnedSidebar = onTogglePinnedSidebar
         view.onToggleTaskSidebar = onToggleTaskSidebar
         view.onOpenSearch = onOpenSearch
+        view.onPaneCommand = onPaneCommand
         view.onOpenAIEditor = onOpenAIEditor
         view.install()
         return view
@@ -5725,6 +7167,7 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
         view.onTogglePinnedSidebar = onTogglePinnedSidebar
         view.onToggleTaskSidebar = onToggleTaskSidebar
         view.onOpenSearch = onOpenSearch
+        view.onPaneCommand = onPaneCommand
         view.onOpenAIEditor = onOpenAIEditor
     }
 
@@ -5734,6 +7177,7 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
         var onTogglePinnedSidebar: (() -> Void)?
         var onToggleTaskSidebar: (() -> Void)?
         var onOpenSearch: (() -> Void)?
+        var onPaneCommand: ((PaneCommand.Kind) -> Void)?
         var onOpenAIEditor: (() -> Void)?
         private var observers: [NSObjectProtocol] = []
         private var keyMonitor: Any?
@@ -5761,6 +7205,18 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
                     case 34: // I
                         self.onToggleTaskSidebar?()
                         return nil
+                    case 3: // F
+                        self.onPaneCommand?(.find)
+                        return nil
+                    case 5: // G
+                        self.onPaneCommand?(.findNext)
+                        return nil
+                    case 33: // [
+                        self.onPaneCommand?(.back)
+                        return nil
+                    case 30: // ]
+                        self.onPaneCommand?(.forward)
+                        return nil
                     default:
                         return event
                     }
@@ -5771,8 +7227,11 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
                 case 125:
                     self.onToggleSplitView?()
                     return nil
-                case 3:
+                case 31: // O
                     self.onOpenSearch?()
+                    return nil
+                case 5: // G
+                    self.onPaneCommand?(.findPrevious)
                     return nil
                 case 14:
                     self.onOpenAIEditor?()
@@ -5828,6 +7287,25 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
             })
 
             observers.append(NotificationCenter.default.addObserver(
+                forName: .findInWorkspacePane,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self, self.isActiveWindow else { return }
+                self.onPaneCommand?(.find)
+            })
+
+            observers.append(NotificationCenter.default.addObserver(
+                forName: .navigateWorkspacePane,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                guard let self, self.isActiveWindow else { return }
+                let isForward = (notification.userInfo?["forward"] as? Bool) == true
+                self.onPaneCommand?(isForward ? .forward : .back)
+            })
+
+            observers.append(NotificationCenter.default.addObserver(
                 forName: .openWorkspaceAIEditor,
                 object: nil,
                 queue: .main
@@ -5851,6 +7329,8 @@ extension Notification.Name {
     static let toggleWorkspaceTaskSidebar = Notification.Name("SoSimpleToggleWorkspaceTaskSidebar")
     static let openWorkspaceSearch = Notification.Name("SoSimpleOpenWorkspaceSearch")
     static let openWorkspaceAIEditor = Notification.Name("SoSimpleOpenWorkspaceAIEditor")
+    static let findInWorkspacePane = Notification.Name("SoSimpleFindInWorkspacePane")
+    static let navigateWorkspacePane = Notification.Name("SoSimpleNavigateWorkspacePane")
 }
 
 #Preview {

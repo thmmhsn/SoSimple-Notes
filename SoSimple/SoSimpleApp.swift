@@ -36,10 +36,25 @@ struct SoSimpleApp: App {
                 }
                 .keyboardShortcut("t", modifiers: .command)
 
-                Button("Search Notes") {
+                Button("Jump to Note…") {
                     NotificationCenter.default.post(name: .openWorkspaceSearch, object: nil)
                 }
-                .keyboardShortcut("f", modifiers: [.command, .shift])
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+
+                Button("Find in Current Note") {
+                    NotificationCenter.default.post(name: .findInWorkspacePane, object: nil)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+
+                Button("Back") {
+                    NotificationCenter.default.post(name: .navigateWorkspacePane, object: nil, userInfo: ["forward": false])
+                }
+                .keyboardShortcut("[", modifiers: .command)
+
+                Button("Forward") {
+                    NotificationCenter.default.post(name: .navigateWorkspacePane, object: nil, userInfo: ["forward": true])
+                }
+                .keyboardShortcut("]", modifiers: .command)
 
                 Button("Edit with AI") {
                     NotificationCenter.default.post(name: .openWorkspaceAIEditor, object: nil)
