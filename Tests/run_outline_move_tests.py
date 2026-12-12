@@ -27,8 +27,10 @@ start = source.index('    private func scheduleSave() {')
 end = source.index('    private func flushPendingSave()', start)
 source = source[:start] + '    private func scheduleSave() {}\n\n' + source[end:]
 source = source.replace(
-    'let undoManager = NSApp.keyWindow?.firstResponder?.undoManager ?? NSApp.keyWindow?.undoManager',
-    'let undoManager: UndoManager? = testUndoManager')
+    'let undoManager = preferredUndoManager\n'
+    '            ?? NSApp.keyWindow?.firstResponder?.undoManager\n'
+    '            ?? NSApp.keyWindow?.undoManager',
+    'let undoManager: UndoManager? = preferredUndoManager ?? testUndoManager')
 source += r'''
 @MainActor private let testUndoManager = UndoManager()
 
@@ -158,7 +160,56 @@ source += r'''
         multiStore.toggleComplete([x.id, y.id])
         precondition(!multiStore.isComplete(x.id) && !multiStore.isComplete(y.id))
         testUndoManager.endUndoGrouping()
-        print("Outline move regression checks passed")
+
+        // AI change markers ignore deletion and index shifts from insertion/removal.
+        let aiOriginal = OutlineItem(title: "Page", children: [a, b, c])
+        func changes(_ children: [OutlineItem]) -> Set<UUID> {
+            var edited = aiOriginal
+            edited.children = children
+            return AIChangeDiff.changedIDs(from: aiOriginal, to: edited)
+        }
+        let added = OutlineItem(title: "New")
+        precondition(changes([added, a, b, c]) == [added.id])
+        precondition(changes([a, c]).isEmpty)
+        precondition(changes([c, b, a]) == [a.id, c.id])
+        var renamed = a
+        renamed.title = "Renamed"
+        var completed = b
+        completed.isComplete = true
+        var tagged = c
+        tagged.tags = ["i"]
+        precondition(changes([renamed, completed, tagged]) == [a.id, b.id, c.id])
+        var movedFrom = a
+        movedFrom.children = []
+        var movedTo = b
+        movedTo.children = [leaf]
+        precondition(changes([movedFrom, movedTo, c]) == [leaf.id])
+        var expanded = a
+        expanded.isExpanded.toggle()
+        precondition(changes([expanded, b, c]).isEmpty)
+
+        // Whole-page AI edits and note edits use the supplied window undo manager.
+        let aiStore = OutlineStore(testItems: [aiOriginal])
+        let aiUndo = UndoManager()
+        aiUndo.groupsByEvent = false
+        aiUndo.beginUndoGrouping()
+        aiStore.replaceRootItems(with: [added], actionName: "AI Edit", undoManager: aiUndo)
+        aiUndo.endUndoGrouping()
+        precondition(aiStore.items == [added])
+        aiUndo.undo()
+        precondition(aiStore.items == [aiOriginal])
+        aiUndo.redo()
+        precondition(aiStore.items == [added])
+        var editedNote = added
+        editedNote.title = "Edited"
+        aiUndo.beginUndoGrouping()
+        precondition(aiStore.replaceItem(with: added.id, using: editedNote, undoManager: aiUndo))
+        aiUndo.endUndoGrouping()
+        aiUndo.undo()
+        precondition(aiStore.items == [added])
+        aiStore.flashHighlight([added.id])
+        precondition(aiStore.highlightedItemIDs == [added.id])
+        print("Outline move and AI change regression checks passed")
     }
 }
 '''
@@ -166,7 +217,11 @@ with tempfile.TemporaryDirectory(prefix='outline-move-tests-') as directory:
     path = Path(directory)
     swift = path / 'OutlineMoveTests.swift'
     swift.write_text(source)
-    subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-module-cache-path',
+    subprocess.run(['xcrun', 'swiftc', '-parse-as-library', '-default-isolation', 'MainActor',
+                    '-module-cache-path',
                     str(path / 'ModuleCache'), str(swift), str(root / 'SoSimple/SyncStatus.swift'),
+                    str(root / 'SoSimple/NoteAgent.swift'),
+                    str(root / 'SoSimple/NoteNavigator.swift'),
+                    str(root / 'SoSimple/InstructionSpellFixer.swift'),
                     '-o', str(path / 'tests')], check=True)
     subprocess.run([str(path / 'tests')], check=True)

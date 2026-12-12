@@ -295,6 +295,7 @@ struct AISettingsView: View {
     @StateObject private var manager = OllamaSetupManager()
     @AppStorage("OllamaModel") private var modelOverride = ""
     @AppStorage("OllamaHost") private var hostOverride = ""
+    @AppStorage("OllamaThink") private var thinksBeforeAnswering = false
 
     var body: some View {
         Form {
@@ -308,12 +309,21 @@ struct AISettingsView: View {
             } header: {
                 Text("Local AI")
             } footer: {
-                Text("Edit with AI runs on this Mac using Ollama. Nothing is sent to the cloud.")
+                Text("The AI bar at the bottom of the editor runs on this Mac using Ollama. Nothing is sent to the cloud.")
                     .foregroundStyle(.secondary)
             }
 
             Section("Download") {
                 pullSection
+            }
+
+            Section {
+                Toggle("Think before answering", isOn: $thinksBeforeAnswering)
+            } header: {
+                Text("Accuracy")
+            } footer: {
+                Text("More reliable with vague or misspelled requests, but each edit takes about 2 seconds instead of under 1.")
+                    .foregroundStyle(.secondary)
             }
 
             Section("Advanced") {

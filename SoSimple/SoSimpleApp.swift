@@ -56,11 +56,6 @@ struct SoSimpleApp: App {
                 }
                 .keyboardShortcut("]", modifiers: .command)
 
-                Button("Edit with AI") {
-                    NotificationCenter.default.post(name: .openWorkspaceAIEditor, object: nil)
-                }
-                .keyboardShortcut("e", modifiers: [.command, .shift])
-
                 Button("Toggle Split View") {
                     NotificationCenter.default.post(name: .toggleWorkspaceSplitView, object: nil)
                 }

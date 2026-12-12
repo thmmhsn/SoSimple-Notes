@@ -460,303 +460,6 @@ private struct SidebarCacheSignature: Equatable {
     let projectTitle: String?
 }
 
-/// Compact, id-free view of a note sent to the local model. Existing notes carry a
-/// short `ref` ("n1", "n2", …) so the model never has to copy UUIDs.
-private struct AIEditRequestNode: Codable {
-    let ref: String
-    let title: String
-    let done: Bool
-    let tags: [String]
-    let children: [AIEditRequestNode]
-}
-
-/// Node shape the model returns. Every field is optional so partial answers from a
-/// small model still decode; missing fields fall back to the original note.
-private struct AIEditResponseNode: Decodable {
-    var ref: String?
-    var title: String?
-    var done: Bool?
-    var tags: [String]?
-    var children: [AIEditResponseNode]?
-
-    private enum CodingKeys: String, CodingKey {
-        case ref, title, done, isComplete, tags, children
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        ref = try? container.decodeIfPresent(String.self, forKey: .ref)
-        title = try? container.decodeIfPresent(String.self, forKey: .title)
-        done = (try? container.decodeIfPresent(Bool.self, forKey: .done))
-            ?? (try? container.decodeIfPresent(Bool.self, forKey: .isComplete))
-        tags = try? container.decodeIfPresent([String].self, forKey: .tags)
-        children = try? container.decodeIfPresent([AIEditResponseNode].self, forKey: .children)
-    }
-}
-
-private struct OllamaChatRequest: Encodable {
-    struct Message: Encodable {
-        let role: String
-        let content: String
-    }
-
-    struct Options: Encodable {
-        let temperature: Double
-        let num_ctx: Int
-    }
-
-    let model: String
-    let messages: [Message]
-    let stream: Bool
-    let format: String
-    let think: Bool
-    let options: Options
-}
-
-private struct OllamaChatResponse: Decodable {
-    struct Message: Decodable {
-        let content: String
-    }
-
-    let message: Message?
-    let error: String?
-}
-
-private struct OllamaErrorResponse: Decodable {
-    let error: String
-}
-
-private enum AINodeEditError: LocalizedError {
-    case emptyInstruction
-    case missingNode
-    case ollamaUnavailable
-    case modelMissing(String)
-    case failed(String)
-    case invalidResponse
-
-    var errorDescription: String? {
-        switch self {
-        case .emptyInstruction:
-            return "Type an edit instruction first."
-        case .missingNode:
-            return "Select or focus a note before editing with AI."
-        case .ollamaUnavailable:
-            return "Could not reach Ollama at \(OllamaNodeEditor.baseURL.absoluteString). Open Settings (⌘,) to install or start Ollama."
-        case .modelMissing(let model):
-            return "The model \(model) is not downloaded. Open Settings (⌘,) to download it."
-        case .failed(let message):
-            return message.isEmpty ? "The local model could not edit this note." : message
-        case .invalidResponse:
-            return "The local model returned an invalid edit. Try rephrasing the request."
-        }
-    }
-}
-
-/// Edits a focused note directly with a local Ollama model (qwen3.5:9b by default).
-/// Override with the `OllamaModel` / `OllamaHost` user defaults or the
-/// `SUBNOTE_OLLAMA_MODEL` / `OLLAMA_HOST` environment variables.
-enum OllamaNodeEditor {
-    static let defaultModel = "qwen3.5:9b"
-
-    static var model: String {
-        let environment = ProcessInfo.processInfo.environment
-        if let value = UserDefaults.standard.string(forKey: "OllamaModel"), !value.isEmpty { return value }
-        if let value = environment["SUBNOTE_OLLAMA_MODEL"], !value.isEmpty { return value }
-        return defaultModel
-    }
-
-    static var baseURL: URL {
-        let environment = ProcessInfo.processInfo.environment
-        let rawHost = UserDefaults.standard.string(forKey: "OllamaHost").flatMap { $0.isEmpty ? nil : $0 }
-            ?? environment["OLLAMA_HOST"].flatMap { $0.isEmpty ? nil : $0 }
-            ?? "http://127.0.0.1:11434"
-        let host = rawHost.contains("://") ? rawHost : "http://\(rawHost)"
-        return URL(string: host) ?? URL(string: "http://127.0.0.1:11434")!
-    }
-
-    private static let systemPrompt = """
-    You are Subnote's note editor. You edit one note and its nested subnotes.
-
-    You receive JSON with:
-    - instruction: what the user wants changed.
-    - path: breadcrumb titles from Home to the note (context only).
-    - node: the note. "title" is its text, "done" marks a completed task, "tags" are its tags, "children" are its subnotes. Each existing note has a "ref" id.
-
-    Words like "this", "it", "the note", "these tasks" or "this list" refer to node and its children.
-
-    Apply the instruction directly and return the full edited node as JSON with exactly this shape:
-    {"ref": "n1", "title": "...", "done": false, "tags": [], "children": [ ...same shape... ]}
-
-    Rules:
-    - Keep the "ref" of every existing note you keep, even if you move or rename it.
-    - New notes use "ref": null.
-    - Drop a note from children to delete it.
-    - Keep titles, done and tags unchanged unless the instruction asks to change them.
-    - Make only the change that was asked for.
-    - Return only the JSON object. No Markdown, no explanation.
-    """
-
-    static func edit(node: OutlineItem, path: [String], instruction: String) async throws -> OutlineItem {
-        let trimmedInstruction = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedInstruction.isEmpty else { throw AINodeEditError.emptyInstruction }
-
-        var originalsByRef: [String: OutlineItem] = [:]
-        var nextRef = 1
-        func makeRequestNode(_ item: OutlineItem) -> AIEditRequestNode {
-            let ref = "n\(nextRef)"
-            nextRef += 1
-            originalsByRef[ref] = item
-            return AIEditRequestNode(
-                ref: ref,
-                title: item.title,
-                done: item.isComplete,
-                tags: item.tags,
-                children: item.children.map(makeRequestNode)
-            )
-        }
-        let requestNode = makeRequestNode(node)
-
-        struct UserPayload: Encodable {
-            let instruction: String
-            let path: [String]
-            let node: AIEditRequestNode
-        }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let payloadData = try encoder.encode(UserPayload(instruction: trimmedInstruction, path: path, node: requestNode))
-        guard let payloadJSON = String(data: payloadData, encoding: .utf8) else {
-            throw AINodeEditError.invalidResponse
-        }
-
-        let content = try await chat(userMessage: payloadJSON)
-        let responseNode = try decodeResponseNode(from: content)
-        return rebuild(responseNode, root: node, rootRef: requestNode.ref, originalsByRef: originalsByRef)
-    }
-
-    private static func chat(userMessage: String) async throws -> String {
-        let model = model
-        let body = OllamaChatRequest(
-            model: model,
-            messages: [
-                .init(role: "system", content: systemPrompt),
-                .init(role: "user", content: userMessage)
-            ],
-            stream: false,
-            format: "json",
-            think: false,
-            options: .init(temperature: 0.2, num_ctx: 16384)
-        )
-
-        var request = URLRequest(url: baseURL.appendingPathComponent("api/chat"))
-        request.httpMethod = "POST"
-        request.timeoutInterval = 300
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(body)
-
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await URLSession.shared.data(for: request)
-        } catch let error as URLError where [.cannotConnectToHost, .cannotFindHost, .networkConnectionLost, .notConnectedToInternet].contains(error.code) {
-            throw AINodeEditError.ollamaUnavailable
-        } catch let error as URLError where error.code == .timedOut {
-            throw AINodeEditError.failed("The local model took too long to respond.")
-        } catch {
-            throw AINodeEditError.failed(error.localizedDescription)
-        }
-
-        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 200
-        guard (200..<300).contains(statusCode) else {
-            let message = (try? JSONDecoder().decode(OllamaErrorResponse.self, from: data).error)
-                ?? String(data: data, encoding: .utf8)
-                ?? ""
-            if statusCode == 404 || message.localizedCaseInsensitiveContains("not found") {
-                throw AINodeEditError.modelMissing(model)
-            }
-            throw AINodeEditError.failed(message.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-
-        guard let decoded = try? JSONDecoder().decode(OllamaChatResponse.self, from: data) else {
-            throw AINodeEditError.invalidResponse
-        }
-        if let error = decoded.error, !error.isEmpty {
-            throw AINodeEditError.failed(error)
-        }
-        guard let content = decoded.message?.content else {
-            throw AINodeEditError.invalidResponse
-        }
-        return content
-    }
-
-    private static func decodeResponseNode(from output: String) throws -> AIEditResponseNode {
-        var text = output
-        // Strip any reasoning block a thinking model may still emit inline.
-        if let thinkEnd = text.range(of: "</think>") {
-            text = String(text[thinkEnd.upperBound...])
-        }
-        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if
-            let start = text.firstIndex(of: "{"),
-            let end = text.lastIndex(of: "}"),
-            start <= end {
-            text = String(text[start...end])
-        }
-
-        guard
-            let data = text.data(using: .utf8),
-            var node = try? JSONDecoder().decode(AIEditResponseNode.self, from: data)
-        else {
-            throw AINodeEditError.invalidResponse
-        }
-
-        // Some models wrap the result, e.g. {"node": {...}}.
-        if node.title == nil, node.children == nil,
-           let wrapper = try? JSONDecoder().decode([String: AIEditResponseNode].self, from: data),
-           let inner = wrapper["node"] ?? wrapper.values.first {
-            node = inner
-        }
-        guard node.title != nil || node.children != nil else {
-            throw AINodeEditError.invalidResponse
-        }
-        return node
-    }
-
-    /// Maps the model's answer back onto real notes: known refs keep their id and
-    /// expansion state; unknown or missing refs become new notes. The root always keeps
-    /// the focused note's id. A ref is reused at most once so duplicates can't clash.
-    private static func rebuild(
-        _ response: AIEditResponseNode,
-        root: OutlineItem,
-        rootRef: String,
-        originalsByRef: [String: OutlineItem]
-    ) -> OutlineItem {
-        var usedRefs: Set<String> = [rootRef]
-
-        func build(_ response: AIEditResponseNode, fallback: OutlineItem?) -> OutlineItem {
-            let original: OutlineItem? = fallback ?? response.ref.flatMap { ref in
-                guard !usedRefs.contains(ref), let item = originalsByRef[ref] else { return nil }
-                usedRefs.insert(ref)
-                return item
-            }
-
-            let children = response.children.map { $0.map { build($0, fallback: nil) } }
-                ?? original?.children
-                ?? []
-
-            return OutlineItem(
-                id: original?.id ?? UUID(),
-                title: response.title ?? original?.title ?? "",
-                isExpanded: original?.isExpanded ?? true,
-                isComplete: response.done ?? original?.isComplete ?? false,
-                tags: response.tags ?? original?.tags ?? [],
-                children: children
-            )
-        }
-
-        return build(response, fallback: root)
-    }
-}
-
 @MainActor
 final class OutlineStore: ObservableObject {
     @Published private(set) var items: [OutlineItem] = [] {
@@ -964,6 +667,11 @@ final class OutlineStore: ObservableObject {
         appendPinnedItems(in: self.items, path: [], parentID: nil, inheritedProjectTitle: nil, into: &items)
         pinnedItemsCache = items
         return items
+    }
+
+    /// Every note, flattened with its breadcrumb path. Cached until the outline changes.
+    func allNoteEntries() -> [OutlineSearchResult] {
+        allSearchResults()
     }
 
     func searchResults(matching query: String, limit: Int = 60) -> [OutlineSearchResult] {
@@ -1334,15 +1042,47 @@ final class OutlineStore: ObservableObject {
         removeItems(with: ids, from: &items)
     }
 
-    func replaceItem(with id: UUID, using replacement: OutlineItem, actionName: String = "Edit Note") -> Bool {
+    func replaceItem(
+        with id: UUID,
+        using replacement: OutlineItem,
+        actionName: String = "Edit Note",
+        undoManager: UndoManager? = nil
+    ) -> Bool {
         guard itemSummaries[id] != nil else { return false }
         var replacement = replacement
         replacement.id = id
         guard item(for: id) != replacement else { return true }
-        recordUndoSnapshot(actionName: actionName)
+        recordUndoSnapshot(actionName: actionName, undoManager: undoManager)
         return update(id) { item in
             item = replacement
         }
+    }
+
+    /// Replaces all top-level notes in one undoable step (AI edits at Home).
+    func replaceRootItems(
+        with replacement: [OutlineItem],
+        actionName: String = "Edit Notes",
+        undoManager: UndoManager? = nil
+    ) {
+        guard items != replacement else { return }
+        recordUndoSnapshot(actionName: actionName, undoManager: undoManager)
+        items = replacement
+    }
+
+    /// Notes the AI just changed. Rows draw a marker behind their text while their id
+    /// is in here, then fade it out.
+    @Published private(set) var highlightedItemIDs: Set<UUID> = []
+    private var highlightClearWorkItem: DispatchWorkItem?
+
+    func flashHighlight(_ ids: Set<UUID>, for duration: TimeInterval = 2) {
+        guard !ids.isEmpty else { return }
+        highlightClearWorkItem?.cancel()
+        highlightedItemIDs = ids
+        let work = DispatchWorkItem { [weak self] in
+            self?.highlightedItemIDs = []
+        }
+        highlightClearWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
     }
 
     func toggleExpanded(_ id: UUID) {
@@ -1380,9 +1120,11 @@ final class OutlineStore: ObservableObject {
         return copiedItems
     }
 
-    private func recordUndoSnapshot(actionName: String) {
+    private func recordUndoSnapshot(actionName: String, undoManager preferredUndoManager: UndoManager? = nil) {
         guard !isLoadingItems else { return }
-        let undoManager = NSApp.keyWindow?.firstResponder?.undoManager ?? NSApp.keyWindow?.undoManager
+        let undoManager = preferredUndoManager
+            ?? NSApp.keyWindow?.firstResponder?.undoManager
+            ?? NSApp.keyWindow?.undoManager
         guard let undoManager else { return }
         registerUndoRestoration(of: items, actionName: actionName, with: undoManager)
     }
@@ -2337,6 +2079,7 @@ struct ContentView: View {
                                 isComplete: store.isComplete(item.id),
                                 isSelected: selectedItemIDs.contains(item.id),
                                 findHighlight: findHighlight(for: item.id, currentMatchID: currentFindMatchID),
+                                isHighlighted: store.highlightedItemIDs.contains(item.id),
                                 editingItemID: $editingItemID,
                                 activeDropTarget: $activeDropTarget,
                                 draggedItemID: $draggedItemID,
@@ -2453,6 +2196,8 @@ struct ContentView: View {
                     rowFrames = frames
                 }
             }
+            // Room to scroll the last rows above the floating AI bar.
+            .contentMargins(.bottom, AIAgentBar.reservedHeight, for: .scrollContent)
             // Zooming swaps in a different (often much shorter) list. Without a fresh
             // identity the scroll view keeps the old offset and lazy layout, leaving the
             // zoomed note scrolled out of view so the pane looks empty.
@@ -3192,7 +2937,6 @@ struct WorkspaceView: View {
     @State private var isPinnedSidebarEnabled = true
     @State private var isTaskSidebarEnabled = true
     @State private var isSearchPresented = false
-    @State private var isAIEditorPresented = false
     @AppStorage("subnote.hideDone.global") private var hidesCompletedGlobally = false
     @State private var selectedSidebarTag: String?
     @State private var mainFocusRequest: UUID?
@@ -3205,11 +2949,11 @@ struct WorkspaceView: View {
     @State private var mainPaneCommand: PaneCommand?
     @State private var secondaryPaneCommand: PaneCommand?
     @State private var splitFraction: CGFloat = 0.5
-    @State private var activeAIItemID: UUID?
-    @State private var aiEditInstruction = ""
-    @State private var isAIEditSubmitting = false
-    @State private var aiEditErrorMessage: String?
-    @State private var pendingAIEdit: PendingAIEdit?
+    /// The AI bar works on the page being viewed: the active pane's zoomed note, or nil
+    /// at Home. Not the row with the cursor, and never a page the user has left.
+    private var activeAIItemID: UUID? {
+        isSplitViewEnabled && isSecondaryPaneActive ? secondaryPanePath : mainPanePath
+    }
     @AppStorage(BackgroundSurface.window.storageKey(for: .dark)) private var windowBackgroundDarkHex = BackgroundSurface.window.defaultHex(for: .dark)
     @AppStorage(BackgroundSurface.window.storageKey(for: .light)) private var windowBackgroundLightHex = BackgroundSurface.window.defaultHex(for: .light)
     @Environment(\.colorScheme) private var systemColorScheme
@@ -3247,23 +2991,6 @@ struct WorkspaceView: View {
                 .transition(.opacity.combined(with: .scale(scale: 0.98)))
             }
 
-            if isAIEditorPresented {
-                AIEditView(
-                    store: store,
-                    targetItemID: activeAIItemID,
-                    instruction: $aiEditInstruction,
-                    isSubmitting: $isAIEditSubmitting,
-                    errorMessage: $aiEditErrorMessage,
-                    onProposalReady: { proposal in
-                        isAIEditorPresented = false
-                        pendingAIEdit = proposal
-                    },
-                    onDismiss: {
-                        isAIEditorPresented = false
-                    }
-                )
-                .transition(.opacity.combined(with: .scale(scale: 0.98)))
-            }
         }
         .background(
             WorkspaceCommandReceiver(
@@ -3285,19 +3012,9 @@ struct WorkspaceView: View {
                 },
                 onPaneCommand: { kind in
                     sendToActivePane(PaneCommand(kind))
-                },
-                onOpenAIEditor: {
-                    if !isAIEditSubmitting {
-                        aiEditInstruction = ""
-                        aiEditErrorMessage = nil
-                    }
-                    isAIEditorPresented = true
                 }
             )
         )
-        .sheet(item: $pendingAIEdit) { proposal in
-            AIEditDiffSheet(store: store, proposal: proposal)
-        }
         .frame(minWidth: 920, minHeight: 520)
     }
 
@@ -3329,6 +3046,21 @@ struct WorkspaceView: View {
                 }
 
                 editorPanels
+                    // Floats over the editor so the editor keeps its full height and
+                    // background; the outline adds bottom scroll margin to clear it.
+                    .overlay(alignment: .bottom) {
+                        AIAgentBar(
+                            store: store,
+                            targetItemID: activeAIItemID,
+                            onNavigate: { id in
+                                if isSplitViewEnabled && isSecondaryPaneActive {
+                                    secondaryFocusRequest = id
+                                } else {
+                                    mainFocusRequest = id
+                                }
+                            }
+                        )
+                    }
                     .workspacePanel()
                     .padding(.leading, isPinnedSidebarEnabled ? 0 : WorkspacePanelStyle.inset)
                     .padding(.trailing, WorkspacePanelStyle.inset)
@@ -3372,9 +3104,6 @@ struct WorkspaceView: View {
                         focusRequest: $mainFocusRequest,
                         hidesCompletedItems: hidesCompletedGlobally,
                         paneCommand: mainPaneCommand,
-                        onAIContextChange: { id in
-                            activeAIItemID = id
-                        },
                         onActivate: {
                             if isSecondaryPaneActive { isSecondaryPaneActive = false }
                         },
@@ -3396,9 +3125,6 @@ struct WorkspaceView: View {
                         focusRequest: $secondaryFocusRequest,
                         hidesCompletedItems: hidesCompletedGlobally,
                         paneCommand: secondaryPaneCommand,
-                        onAIContextChange: { id in
-                            activeAIItemID = id
-                        },
                         onActivate: {
                             if !isSecondaryPaneActive { isSecondaryPaneActive = true }
                         },
@@ -3417,9 +3143,6 @@ struct WorkspaceView: View {
                 focusRequest: $mainFocusRequest,
                 hidesCompletedItems: hidesCompletedGlobally,
                 paneCommand: mainPaneCommand,
-                onAIContextChange: { id in
-                    activeAIItemID = id
-                },
                 initialFocusedItemID: mainPanePath,
                 onFocusedItemChange: { mainPanePath = $0 }
             )
@@ -3597,454 +3320,572 @@ extension View {
     }
 }
 
-struct PendingAIEdit: Identifiable {
-    let id = UUID()
-    let targetItemID: UUID
-    let path: [String]
-    let instruction: String
-    let originalNode: OutlineItem
-    let editedNode: OutlineItem
-}
+/// Floating prompt at the bottom of the editor. Typed or spoken instructions go to the
+/// local agent, which edits the active note in place (undo with ⌘Z) or opens another note.
+struct AIAgentBar: View {
+    /// Bar height plus its bottom padding, reserved under scrolling content.
+    static let reservedHeight: CGFloat = 80
 
-struct AIEditView: View {
     @ObservedObject var store: OutlineStore
     let targetItemID: UUID?
-    @Binding var instruction: String
-    @Binding var isSubmitting: Bool
-    @Binding var errorMessage: String?
-    let onProposalReady: (PendingAIEdit) -> Void
-    let onDismiss: () -> Void
+    /// Opens a note in the active pane.
+    let onNavigate: (UUID) -> Void
+    @State private var instruction = ""
+    @State private var isSubmitting = false
+    @State private var errorMessage: String?
+    @State private var statusMessage: String?
+    @State private var statusClearTask: Task<Void, Never>?
+    @State private var showsMicrophoneSettingsButton = false
+    /// Notes to pick from when "open X" matches several notes equally well.
+    @State private var navigationChoices: [NoteNavigationCandidate] = []
+    @State private var choicesTitle = ""
+    @State private var pendingThenInstruction: String?
+    @State private var pendingThenIsSpoken = false
+    /// The choices are notes to open and add into.
+    @State private var pendingChoicesAddInPlace = false
+    /// Commands spoken while the agent was still working on the previous one.
+    @State private var queuedUtterances: [String] = []
     @FocusState private var isPromptFocused: Bool
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.undoManager) private var undoManager
+    @StateObject private var voice = VoiceInstructionRecognizer()
 
     var body: some View {
-        ZStack(alignment: .top) {
-            Color.black.opacity(colorScheme == .dark ? 0.28 : 0.16)
-                .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .onTapGesture(perform: onDismiss)
-
-            VStack(spacing: 0) {
-                promptField
-
-                if let errorMessage {
-                    Divider()
-                    Text(errorMessage)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.red)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 12)
+        VStack(spacing: 0) {
+            if !navigationChoices.isEmpty {
+                choicesList
+                Divider()
+            }
+            if let errorMessage {
+                messageRow {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(errorMessage)
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if showsMicrophoneSettingsButton {
+                            Button("Open Microphone Settings…") {
+                                VoiceInstructionError.openMicrophoneSettings()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
                 }
+                Divider()
+            } else if let statusMessage {
+                messageRow {
+                    Text(statusMessage).foregroundStyle(.secondary)
+                }
+                Divider()
             }
-            .frame(width: 620)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10), lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.18), radius: 28, y: 18)
-            .padding(.top, 82)
+
+            promptField
         }
-        .background(
-            AIEditKeyboardMonitor(onDismiss: onDismiss)
-                .frame(width: 0, height: 0)
+        .frame(maxWidth: 640)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10), lineWidth: 1)
         )
-        .onAppear {
-            guard !isSubmitting else { return }
-            DispatchQueue.main.async {
-                isPromptFocused = true
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.30 : 0.14), radius: 18, y: 8)
+        .padding(.horizontal, 24)
+        .padding(.bottom, 16)
+        .onDisappear {
+            Task { await voice.cancel() }
+        }
+        .onChange(of: voice.transcript) { _, transcript in
+            if voice.isListening, !transcript.isEmpty || !isSubmitting {
+                instruction = transcript
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            // The microphone only stays on while Subnote is in front.
+            if voice.isBusy {
+                stopListening()
+                showStatus("Microphone turned off because Subnote went to the background.")
+            }
+        }
+        .onChange(of: isPromptFocused) { _, focused in
+            if focused { OllamaNodeEditor.warmUp() }
+        }
+    }
+
+    private func messageRow<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(alignment: .top) {
+            content()
+                .font(.system(size: 12, weight: .medium))
+            Spacer(minLength: 8)
+            Button {
+                errorMessage = nil
+                statusMessage = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    private var promptPlaceholder: String {
+        switch voice.state {
+        case .preparing(let message):
+            return message
+        case .listening, .finishing:
+            return isSubmitting ? "Working… keep talking for the next command" : "Listening… say a command"
+        case .idle:
+            if isSubmitting { return "Working…" }
+            return targetItemID == nil
+                ? "Ask AI to open a note"
+                : "Ask AI to edit or open a note"
         }
     }
 
     private var promptField: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Image(systemName: "sparkles")
-                .font(.system(size: 18, weight: .semibold))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.secondary)
-                .frame(width: 24)
+                .frame(width: 20)
 
-            TextField("Ask the local AI to edit this note", text: $instruction)
+            TextField(promptPlaceholder, text: $instruction)
                 .textFieldStyle(.plain)
-                .font(.system(size: 22, weight: .regular))
+                .font(.system(size: 15))
                 .focused($isPromptFocused)
-                .disabled(isSubmitting)
-                .onSubmit {
-                    submit()
-                }
+                .disabled(isSubmitting || voice.isBusy)
+                .onSubmit { submitOrPickChoice() }
+                .onExitCommand { cancelInput() }
 
             if isSubmitting {
                 ProgressView()
                     .controlSize(.small)
-                    .frame(width: 24)
-            } else if !instruction.isEmpty {
-                Button {
-                    submit()
-                } label: {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                    .frame(width: 22)
+            } else {
+                if !instruction.isEmpty && !voice.isBusy {
+                    Button {
+                        submit()
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Send")
                 }
-                .buttonStyle(.plain)
-                .help("Submit")
+                microphoneButton
             }
         }
-        .padding(.horizontal, 18)
-        .frame(height: 62)
+        .padding(.horizontal, 14)
+        .frame(height: 46)
     }
 
-    private func submit() {
-        guard !isSubmitting else { return }
-        isSubmitting = true
-        errorMessage = nil
+    @ViewBuilder
+    private var microphoneButton: some View {
+        switch voice.state {
+        case .idle:
+            Button(action: startListening) {
+                Image(systemName: "mic")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22)
+            }
+            .buttonStyle(.plain)
+            .help("Turn on the microphone for hands-free commands")
+        case .preparing:
+            ProgressView()
+                .controlSize(.small)
+                .frame(width: 22)
+        case .listening, .finishing:
+            Button(action: stopListening) {
+                Image(systemName: "waveform")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .scaleEffect(1 + CGFloat(voice.level) * 0.35)
+                    .animation(.easeOut(duration: 0.12), value: voice.level)
+                    .frame(width: 22)
+            }
+            .buttonStyle(.plain)
+            .help("Listening. Pause after each command. Click to turn the microphone off")
+        }
+    }
 
+    private var voiceContextStrings: [String] {
+        guard let targetItemID, let node = store.item(for: targetItemID) else { return [] }
+        var titles: [String] = []
+        func collect(_ item: OutlineItem) {
+            guard titles.count < 100 else { return }
+            let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty, title.count <= 80 { titles.append(title) }
+            item.children.forEach(collect)
+        }
+        collect(node)
+        return titles
+    }
+
+    /// With choices showing, typing or saying a number ("2", "second") picks that note.
+    private func submitOrPickChoice(_ text: String? = nil, isSpoken: Bool = false) {
+        let text = text ?? instruction
+        if !navigationChoices.isEmpty {
+            let words = ["first": 1, "one": 1, "second": 2, "two": 2, "third": 3, "three": 3, "fourth": 4, "four": 4, "fifth": 5, "five": 5]
+            let answer = text.lowercased()
+                .trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+                .replacingOccurrences(of: "the ", with: "")
+                .replacingOccurrences(of: " one", with: "")
+            if let number = Int(answer) ?? words[answer], navigationChoices.indices.contains(number - 1) {
+                instruction = ""
+                open(navigationChoices[number - 1], then: pendingThenInstruction, isSpoken: pendingThenIsSpoken)
+                return
+            }
+        }
+        submit(text, isSpoken: isSpoken)
+    }
+
+    private func cancelInput() {
+        navigationChoices = []
+        if voice.isBusy {
+            Task { await voice.cancel() }
+        }
+        instruction = ""
+        errorMessage = nil
+        isPromptFocused = false
+    }
+
+    private func showStatus(_ message: String) {
+        statusMessage = message
+        statusClearTask?.cancel()
+        statusClearTask = Task {
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled else { return }
+            statusMessage = nil
+        }
+    }
+
+    /// Turns on hands-free mode: the microphone stays open and every pause sends one
+    /// command, until the mic is clicked off or Subnote leaves the foreground.
+    private func startListening() {
+        guard !voice.isBusy else { return }
+        errorMessage = nil
+        statusMessage = nil
+        showsMicrophoneSettingsButton = false
+        queuedUtterances = []
+        if !isSubmitting { instruction = "" }
+        OllamaNodeEditor.warmUp()
         Task {
             do {
-                guard let targetItemID, let node = store.item(for: targetItemID) else {
-                    throw AINodeEditError.missingNode
+                try await voice.start(contextualStrings: voiceContextStrings, continuous: true) {
+                    takeUtterance()
                 }
+            } catch {
+                if case VoiceInstructionError.microphoneDenied = error {
+                    showsMicrophoneSettingsButton = true
+                }
+                errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+    }
 
-                let path = store.path(for: targetItemID)
-                let editedNode = try await OllamaNodeEditor.edit(
-                    node: node,
-                    path: path,
-                    instruction: instruction
-                )
+    /// Turns the microphone off. Anything said but not yet sent is discarded.
+    private func stopListening() {
+        guard voice.isBusy else { return }
+        queuedUtterances = []
+        Task { await voice.cancel() }
+        if !isSubmitting { instruction = "" }
+    }
 
-                errorMessage = nil
-                isSubmitting = false
-                onProposalReady(
-                    PendingAIEdit(
-                        targetItemID: targetItemID,
-                        path: path,
-                        instruction: instruction,
-                        originalNode: node,
-                        editedNode: editedNode
+    /// Collects the utterance that just ended and runs it, or queues it while the agent
+    /// is still busy with the previous one.
+    private func takeUtterance() {
+        Task {
+            let spoken = await voice.takeUtterance().trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !spoken.isEmpty else { return }
+            if isSubmitting {
+                queuedUtterances.append(spoken)
+            } else {
+                handleSpoken(spoken)
+            }
+        }
+    }
+
+    private func handleSpoken(_ spoken: String) {
+        let normalized = spoken.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        if ["stop listening", "turn off the mic", "turn off mic", "mic off", "microphone off", "stop the mic"].contains(normalized) {
+            stopListening()
+            showStatus("Microphone off.")
+        } else if ["cancel", "never mind", "nevermind", "stop"].contains(normalized) {
+            instruction = ""
+            navigationChoices = []
+        } else {
+            instruction = spoken
+            submitOrPickChoice(spoken, isSpoken: true)
+        }
+    }
+
+    /// Runs the next command that was spoken while the agent was busy.
+    private func runQueuedUtterance() {
+        guard !isSubmitting, !queuedUtterances.isEmpty else { return }
+        handleSpoken(queuedUtterances.removeFirst())
+    }
+
+    private static let maxAgentSteps = 3
+
+    /// Notes above `id`, from the top level down.
+    private func ancestors(of id: UUID?) -> [(id: UUID, title: String)] {
+        var result: [(id: UUID, title: String)] = []
+        var parent = id.flatMap { store.parentID(for: $0) }
+        while let current = parent {
+            result.append((current, store.title(for: current)))
+            parent = store.parentID(for: current)
+        }
+        return result.reversed()
+    }
+
+    private func submit(_ text: String? = nil, isSpoken: Bool = false) {
+        guard !isSubmitting else { return }
+        let typed = (text ?? instruction).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty else { return }
+        // Fix typos on-device first ("egs" → "eggs" from your notes, "buter" → "butter").
+        let vocabulary = InstructionSpellFixer.vocabulary(from: store.allNoteEntries().map(\.title))
+        let request = InstructionSpellFixer.correct(typed, vocabulary: vocabulary)
+        errorMessage = nil
+        statusMessage = nil
+        navigationChoices = []
+        showsMicrophoneSettingsButton = false
+
+        // "add voice control to pile todos": find the note locally (here "TODO" under
+        // "Pile"), wherever it is, open it, and add there.
+        for placement in NoteNavigationIntent.parsePlacements(request) {
+            let resolution = NoteNavigator.resolve(placement.place, in: store, currentID: targetItemID)
+            let item = request.range(of: placement.item, options: .caseInsensitive).map { String(request[$0]) } ?? placement.item
+            let addInstruction = "add \(item)"
+            if case .match(let candidate, _) = resolution, candidate.score >= Self.placementThreshold {
+                // The page itself was named: the model handles it with full context below.
+                guard candidate.id != targetItemID else { break }
+                addIn(candidate, instruction: addInstruction, isSpoken: isSpoken)
+                return
+            }
+            if case .ambiguous(let candidates, _) = resolution, (candidates.first?.score ?? 0) >= Self.placementThreshold {
+                navigationChoices = candidates
+                pendingThenInstruction = addInstruction
+                pendingThenIsSpoken = isSpoken
+                pendingChoicesAddInPlace = true
+                choicesTitle = "Add to which one?"
+                return
+            }
+        }
+
+        // "open X" is resolved locally against the note index: instant, no model call.
+        if let intent = NoteNavigationIntent.parse(request) {
+            let resolution = NoteNavigator.resolve(intent, in: store, currentID: targetItemID)
+            // A misspelled command word ("opne") only navigates on a clear match; anything
+            // else ("shop for milk" looks like "show …") is left to the model.
+            if intent.verbWasFuzzy {
+                guard case .match = resolution else {
+                    runAgent(startingAt: targetItemID, instruction: request, isSpoken: isSpoken)
+                    return
+                }
+            }
+            switch resolution {
+            case .match(let candidate, let then):
+                open(candidate, then: then, isSpoken: isSpoken)
+            case .ambiguous(let candidates, let then):
+                navigationChoices = candidates
+                pendingThenInstruction = then
+                pendingThenIsSpoken = isSpoken
+                pendingChoicesAddInPlace = false
+                choicesTitle = "Which one?"
+            case .notFound(let query, let suggestions):
+                if suggestions.isEmpty {
+                    errorMessage = "Couldn't find a note called “\(query)”."
+                } else {
+                    navigationChoices = suggestions
+                    pendingThenInstruction = nil
+                    pendingThenIsSpoken = isSpoken
+                    pendingChoicesAddInPlace = false
+                    choicesTitle = "No exact match for “\(query)”. Did you mean:"
+                }
+            }
+            return
+        }
+
+        runAgent(startingAt: targetItemID, instruction: request, isSpoken: isSpoken)
+    }
+
+    /// How sure the index must be before adding into a named note instead of letting the
+    /// model read the request ("add go to the gym" shouldn't land in a "Gym" note by luck).
+    private static let placementThreshold = 0.7
+
+    /// Opens the named note, then runs the add there, so the user sees it land.
+    private func addIn(_ candidate: NoteNavigationCandidate, instruction: String, isSpoken: Bool) {
+        navigationChoices = []
+        onNavigate(candidate.id)
+        let label = (candidate.path.suffix(1) + [candidate.title.isEmpty ? "Untitled" : candidate.title])
+            .joined(separator: " › ")
+        runAgent(startingAt: candidate.id, instruction: instruction, isSpoken: isSpoken, label: label)
+    }
+
+    /// Opens a note picked by the index (or by the user from the choices), then runs any
+    /// remaining instruction there.
+    private func open(_ candidate: NoteNavigationCandidate, then: String?, isSpoken: Bool) {
+        navigationChoices = []
+        if pendingChoicesAddInPlace, let then {
+            pendingChoicesAddInPlace = false
+            addIn(candidate, instruction: then, isSpoken: isSpoken)
+            return
+        }
+        onNavigate(candidate.id)
+        if let then, !then.isEmpty {
+            runAgent(startingAt: candidate.id, instruction: then, isSpoken: isSpoken)
+        } else {
+            finishSubmission()
+            showStatus("Opened “\(candidate.title)”.")
+        }
+    }
+
+    /// - Parameter label: names the edited note in the status message when it isn't
+    ///   the open page ("Pile › TODO").
+    private func runAgent(startingAt startID: UUID?, instruction request: String, isSpoken: Bool, label: String? = nil) {
+        isSubmitting = true
+        Task {
+            do {
+                // Agent loop: each step either edits the current note (done) or opens
+                // another note and, if more was asked, keeps going there.
+                var currentID = startID
+                var currentInstruction = request
+                for _ in 0..<Self.maxAgentSteps {
+                    let node = currentID.flatMap { store.item(for: $0) }
+                    let rootSnapshot = store.items
+                    let outcome = try await OllamaNodeEditor.run(
+                        node: node,
+                        rootItems: store.items,
+                        ancestors: ancestors(of: currentID),
+                        instruction: currentInstruction,
+                        isSpoken: isSpoken
                     )
-                )
+
+                    switch outcome {
+                    case .edit(let editedNode) where currentID == nil:
+                        // At Home: the edited note stands in for the top level.
+                        guard store.items == rootSnapshot else {
+                            throw AINodeEditError.failed("The notes changed while the AI was working. Try again.")
+                        }
+                        store.replaceRootItems(with: editedNode.children, actionName: "AI Edit", undoManager: undoManager)
+                        store.flashHighlight(AIChangeDiff.changedIDs(
+                            from: OutlineItem(id: OllamaNodeEditor.homeID, title: "Home", children: rootSnapshot),
+                            to: editedNode
+                        ))
+                        finishSubmission()
+                        showStatus(editedNode.children == rootSnapshot
+                            ? "No changes were needed."
+                            : "Updated Home. Press ⌘Z to undo.")
+                        return
+
+                    case .edit(let editedNode):
+                        guard let currentID, let node else { throw AINodeEditError.missingNode }
+                        guard store.item(for: currentID) == node else {
+                            throw AINodeEditError.failed("The note changed while the AI was working. Try again.")
+                        }
+                        guard store.replaceItem(
+                            with: currentID,
+                            using: editedNode,
+                            actionName: "AI Edit",
+                            undoManager: undoManager
+                        ) else {
+                            throw AINodeEditError.missingNode
+                        }
+                        store.flashHighlight(AIChangeDiff.changedIDs(from: node, to: editedNode))
+                        finishSubmission()
+                        showStatus(editedNode == node
+                            ? "No changes were needed."
+                            : "Updated “\(label ?? (editedNode.title.isEmpty ? "note" : editedNode.title))”. Press ⌘Z to undo.")
+                        return
+
+                    case .navigate(let destinationID, let then):
+                        if destinationID == OllamaNodeEditor.homeID {
+                            finishSubmission()
+                            showStatus("You're already at Home.")
+                            return
+                        }
+                        if destinationID != currentID {
+                            onNavigate(destinationID)
+                        }
+                        guard let then else {
+                            finishSubmission()
+                            showStatus("Opened “\(store.title(for: destinationID))”.")
+                            return
+                        }
+                        currentID = destinationID
+                        currentInstruction = then
+                    }
+                }
+                throw AINodeEditError.failed("That request needed too many steps. Try splitting it up.")
             } catch {
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 isSubmitting = false
+                runQueuedUtterance()
             }
         }
     }
-}
 
-struct AIEditDiffSheet: View {
-    @ObservedObject var store: OutlineStore
-    let proposal: PendingAIEdit
-    @Environment(\.dismiss) private var dismiss
-    @State private var applyErrorMessage: String?
-
-    private var diffLines: [AIEditDiffLine] {
-        AIEditDiffBuilder.lines(
-            from: proposal.originalNode,
-            to: proposal.editedNode
-        )
-    }
-
-    private var addedCount: Int {
-        diffLines.count { $0.kind == .added }
-    }
-
-    private var removedCount: Int {
-        diffLines.count { $0.kind == .removed }
-    }
-
-    private var hasChanges: Bool {
-        addedCount > 0 || removedCount > 0
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            diff
-            Divider()
-            footer
-        }
-        .frame(width: 760, height: 620)
-    }
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
-                Label("Review AI Edit", systemImage: "sparkles")
-                    .font(.title2.weight(.semibold))
-
-                Spacer()
-
-                if hasChanges {
-                    HStack(spacing: 10) {
-                        Text("+\(addedCount)")
-                            .foregroundStyle(.green)
-                        Text("−\(removedCount)")
-                            .foregroundStyle(.red)
-                    }
-                    .font(.system(.subheadline, design: .monospaced, weight: .semibold))
-                }
-            }
-
-            Text(proposal.path.filter { !$0.isEmpty }.joined(separator: " › "))
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-
-            Text(proposal.instruction)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-        }
-        .padding(20)
-    }
-
-    private var diff: some View {
-        Group {
-            if hasChanges {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(diffLines) { line in
-                            AIEditDiffRow(line: line)
-                        }
-                    }
-                    .padding(.vertical, 8)
-                }
-                .background(Color(nsColor: .textBackgroundColor))
-            } else {
-                ContentUnavailableView(
-                    "No Changes Proposed",
-                    systemImage: "checkmark.circle",
-                    description: Text("The AI returned the note without changing it.")
-                )
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var footer: some View {
-        VStack(spacing: 10) {
-            if let applyErrorMessage {
-                Text(applyErrorMessage)
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
+    private var choicesList: some View {
+        VStack(alignment: .leading, spacing: 2) {
             HStack {
-                Text(hasChanges ? "The note will not change until you apply this edit." : "There is nothing to apply.")
-                    .font(.callout)
+                Text(choicesTitle)
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
-
                 Spacer()
-
-                Button(hasChanges ? "Cancel" : "Close") {
-                    dismiss()
+                Button {
+                    navigationChoices = []
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
                 }
-                .keyboardShortcut(.cancelAction)
+                .buttonStyle(.plain)
+                .help("Dismiss")
+            }
+            .padding(.bottom, 4)
 
-                if hasChanges {
-                    Button("Apply Changes") {
-                        apply()
+            ForEach(Array(navigationChoices.enumerated()), id: \.element.id) { index, candidate in
+                Button {
+                    open(candidate, then: pendingThenInstruction, isSpoken: pendingThenIsSpoken)
+                } label: {
+                    HStack(spacing: 8) {
+                        Text("\(index + 1)")
+                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 14)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(candidate.title.isEmpty ? "Untitled" : candidate.title)
+                                .font(.system(size: 13, weight: .medium))
+                                .lineLimit(1)
+                            if !candidate.path.isEmpty {
+                                Text(candidate.path.joined(separator: " › "))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.head)
+                            }
+                        }
+                        Spacer(minLength: 0)
                     }
-                    .keyboardShortcut(.defaultAction)
+                    .contentShape(Rectangle())
+                    .padding(.vertical, 4)
                 }
+                .buttonStyle(.plain)
             }
         }
-        .padding(20)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
-    private func apply() {
-        guard store.item(for: proposal.targetItemID) == proposal.originalNode else {
-            applyErrorMessage = "This note changed after the preview was generated. Cancel and run the AI edit again."
-            return
-        }
-
-        guard store.replaceItem(
-            with: proposal.targetItemID,
-            using: proposal.editedNode,
-            actionName: "Edit with AI"
-        ) else {
-            applyErrorMessage = AINodeEditError.missingNode.errorDescription
-            return
-        }
-
-        dismiss()
-    }
-}
-
-private struct AIEditDiffSourceLine {
-    let nodeID: UUID
-    let depth: Int
-    let text: String
-}
-
-private struct AIEditDiffLine: Identifiable {
-    enum Kind: Equatable {
-        case unchanged
-        case removed
-        case added
-    }
-
-    let id = UUID()
-    let kind: Kind
-    let depth: Int
-    let text: String
-}
-
-private enum AIEditDiffBuilder {
-    static func lines(from originalNode: OutlineItem, to editedNode: OutlineItem) -> [AIEditDiffLine] {
-        let originalLines = sourceLines(for: originalNode)
-        let editedLines = sourceLines(for: editedNode)
-        let difference = editedLines.difference(from: originalLines) { before, after in
-            before.nodeID == after.nodeID
-        }
-        var removalOffsets = Set<Int>()
-        var insertionOffsets = Set<Int>()
-
-        for change in difference {
-            switch change {
-            case .remove(let offset, _, _):
-                removalOffsets.insert(offset)
-            case .insert(let offset, _, _):
-                insertionOffsets.insert(offset)
-            }
-        }
-
-        var lines: [AIEditDiffLine] = []
-        var originalIndex = 0
-        var editedIndex = 0
-
-        while originalIndex < originalLines.count || editedIndex < editedLines.count {
-            if originalIndex < originalLines.count, removalOffsets.contains(originalIndex) {
-                lines.append(diffLine(.removed, from: originalLines[originalIndex]))
-                originalIndex += 1
-                continue
-            }
-
-            if editedIndex < editedLines.count, insertionOffsets.contains(editedIndex) {
-                lines.append(diffLine(.added, from: editedLines[editedIndex]))
-                editedIndex += 1
-                continue
-            }
-
-            if originalIndex < originalLines.count, editedIndex < editedLines.count {
-                let originalLine = originalLines[originalIndex]
-                let editedLine = editedLines[editedIndex]
-
-                if originalLine.depth == editedLine.depth, originalLine.text == editedLine.text {
-                    lines.append(diffLine(.unchanged, from: originalLine))
-                } else {
-                    lines.append(diffLine(.removed, from: originalLine))
-                    lines.append(diffLine(.added, from: editedLine))
-                }
-                originalIndex += 1
-                editedIndex += 1
-            } else if originalIndex < originalLines.count {
-                lines.append(diffLine(.removed, from: originalLines[originalIndex]))
-                originalIndex += 1
-            } else {
-                lines.append(diffLine(.added, from: editedLines[editedIndex]))
-                editedIndex += 1
-            }
-        }
-
-        return lines
-    }
-
-    private static func sourceLines(for root: OutlineItem) -> [AIEditDiffSourceLine] {
-        var lines: [AIEditDiffSourceLine] = []
-        append(root, depth: 0, to: &lines)
-        return lines
-    }
-
-    private static func append(
-        _ item: OutlineItem,
-        depth: Int,
-        to lines: inout [AIEditDiffSourceLine]
-    ) {
-        let completion = item.isComplete ? "[x]" : "[ ]"
-        let disclosure = item.children.isEmpty ? " " : (item.isExpanded ? "▾" : "▸")
-        let tags = item.tags.isEmpty ? "" : "  [tags: \(item.tags.joined(separator: ", "))]"
-        lines.append(
-            AIEditDiffSourceLine(
-                nodeID: item.id,
-                depth: depth,
-                text: "\(completion) \(disclosure) \(item.title)\(tags)"
-            )
-        )
-
-        for child in item.children {
-            append(child, depth: depth + 1, to: &lines)
-        }
-    }
-
-    private static func diffLine(
-        _ kind: AIEditDiffLine.Kind,
-        from sourceLine: AIEditDiffSourceLine
-    ) -> AIEditDiffLine {
-        AIEditDiffLine(
-            kind: kind,
-            depth: sourceLine.depth,
-            text: sourceLine.text
-        )
-    }
-}
-
-private struct AIEditDiffRow: View {
-    let line: AIEditDiffLine
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 0) {
-            Text(prefix)
-                .fontWeight(.semibold)
-                .foregroundStyle(foregroundColor)
-                .frame(width: 30)
-
-            Text(line.text)
-                .padding(.leading, CGFloat(line.depth) * 18)
-                .textSelection(.enabled)
-
-            Spacer(minLength: 12)
-        }
-        .font(.system(.body, design: .monospaced))
-        .padding(.vertical, 4)
-        .padding(.trailing, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(backgroundColor)
-    }
-
-    private var prefix: String {
-        switch line.kind {
-        case .unchanged:
-            return " "
-        case .removed:
-            return "−"
-        case .added:
-            return "+"
-        }
-    }
-
-    private var foregroundColor: Color {
-        switch line.kind {
-        case .unchanged:
-            return .secondary
-        case .removed:
-            return .red
-        case .added:
-            return .green
-        }
-    }
-
-    private var backgroundColor: Color {
-        switch line.kind {
-        case .unchanged:
-            return .clear
-        case .removed:
-            return .red.opacity(0.12)
-        case .added:
-            return .green.opacity(0.12)
-        }
+    private func finishSubmission() {
+        isSubmitting = false
+        instruction = voice.isListening ? voice.transcript : ""
+        // Hand the keyboard back to the window so ⌘Z undoes the AI edit, not prompt typing.
+        isPromptFocused = false
+        runQueuedUtterance()
     }
 }
 
@@ -5405,6 +5246,8 @@ struct OutlineRow: View {
     let isComplete: Bool
     let isSelected: Bool
     let findHighlight: FindHighlight?
+    /// Just changed by the AI: show a marker behind the text that fades out.
+    var isHighlighted = false
     @Binding var editingItemID: UUID?
     @Binding var activeDropTarget: OutlineDropTarget?
     @Binding var draggedItemID: UUID?
@@ -5482,6 +5325,9 @@ struct OutlineRow: View {
                 )
                 .frame(minHeight: 34, maxHeight: showsFullText ? nil : 34)
                 .frame(minWidth: 80, maxWidth: .infinity, alignment: .leading)
+                .background(alignment: .leading) {
+                    changeHighlight
+                }
             }
 
 //            Button(action: onFocus) {
@@ -5568,6 +5414,25 @@ struct OutlineRow: View {
             return Color.accentColor.opacity(0.18)
         }
         return Color.clear
+    }
+
+    /// A marker-pen highlight sized to the title, like a text background colour.
+    private var changeHighlight: some View {
+        Text(title.isEmpty ? " " : title)
+            .font(.system(size: 16))
+            .lineLimit(1)
+            .hidden()
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(Color.yellow.opacity(0.45))
+            )
+            .padding(.leading, -4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .opacity(isHighlighted ? 1 : 0)
+            .animation(isHighlighted ? .easeIn(duration: 0.15) : .easeOut(duration: 0.9), value: isHighlighted)
+            .allowsHitTesting(false)
     }
 
     private var dropIndicator: some View {
@@ -7053,50 +6918,6 @@ struct SearchKeyboardMonitor: NSViewRepresentable {
     }
 }
 
-struct AIEditKeyboardMonitor: NSViewRepresentable {
-    let onDismiss: () -> Void
-
-    func makeNSView(context: Context) -> MonitorView {
-        let view = MonitorView()
-        view.install()
-        return view
-    }
-
-    func updateNSView(_ view: MonitorView, context: Context) {
-        view.onDismiss = onDismiss
-    }
-
-    final class MonitorView: NSView {
-        var onDismiss: (() -> Void)?
-        private var eventMonitor: Any?
-
-        deinit {
-            if let eventMonitor {
-                NSEvent.removeMonitor(eventMonitor)
-            }
-        }
-
-        func install() {
-            guard eventMonitor == nil else { return }
-            eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard
-                    let self,
-                    event.window === self.window
-                else {
-                    return event
-                }
-
-                if event.keyCode == 53 {
-                    self.onDismiss?()
-                    return nil
-                }
-
-                return event
-            }
-        }
-    }
-}
-
 struct WindowTabConfigurator: NSViewRepresentable {
     let title: String
 
@@ -7146,7 +6967,6 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
     let onToggleTaskSidebar: () -> Void
     let onOpenSearch: () -> Void
     var onPaneCommand: (PaneCommand.Kind) -> Void = { _ in }
-    let onOpenAIEditor: () -> Void
 
     func makeNSView(context: Context) -> ReceiverView {
         let view = ReceiverView()
@@ -7156,7 +6976,6 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
         view.onToggleTaskSidebar = onToggleTaskSidebar
         view.onOpenSearch = onOpenSearch
         view.onPaneCommand = onPaneCommand
-        view.onOpenAIEditor = onOpenAIEditor
         view.install()
         return view
     }
@@ -7168,7 +6987,6 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
         view.onToggleTaskSidebar = onToggleTaskSidebar
         view.onOpenSearch = onOpenSearch
         view.onPaneCommand = onPaneCommand
-        view.onOpenAIEditor = onOpenAIEditor
     }
 
     final class ReceiverView: NSView {
@@ -7178,7 +6996,6 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
         var onToggleTaskSidebar: (() -> Void)?
         var onOpenSearch: (() -> Void)?
         var onPaneCommand: ((PaneCommand.Kind) -> Void)?
-        var onOpenAIEditor: (() -> Void)?
         private var observers: [NSObjectProtocol] = []
         private var keyMonitor: Any?
 
@@ -7232,9 +7049,6 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
                     return nil
                 case 5: // G
                     self.onPaneCommand?(.findPrevious)
-                    return nil
-                case 14:
-                    self.onOpenAIEditor?()
                     return nil
                 default:
                     return event
@@ -7305,14 +7119,7 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
                 self.onPaneCommand?(isForward ? .forward : .back)
             })
 
-            observers.append(NotificationCenter.default.addObserver(
-                forName: .openWorkspaceAIEditor,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                guard let self, self.isActiveWindow else { return }
-                self.onOpenAIEditor?()
-            })
+
         }
 
         private var isActiveWindow: Bool {
@@ -7328,7 +7135,6 @@ extension Notification.Name {
     static let toggleWorkspacePinnedSidebar = Notification.Name("SoSimpleToggleWorkspacePinnedSidebar")
     static let toggleWorkspaceTaskSidebar = Notification.Name("SoSimpleToggleWorkspaceTaskSidebar")
     static let openWorkspaceSearch = Notification.Name("SoSimpleOpenWorkspaceSearch")
-    static let openWorkspaceAIEditor = Notification.Name("SoSimpleOpenWorkspaceAIEditor")
     static let findInWorkspacePane = Notification.Name("SoSimpleFindInWorkspacePane")
     static let navigateWorkspacePane = Notification.Name("SoSimpleNavigateWorkspacePane")
 }
