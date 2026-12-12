@@ -318,7 +318,7 @@ enum OpenAISettings {
     static let retiredTranscriptionModels: Set<String> = [
         "whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe"
     ]
-    static let defaultRoutingModel = "gpt-4.1-mini"
+    static let defaultRoutingModel = "gpt-6-luna"
 
     static var transcriptionModel: String {
         let value = UserDefaults.standard.string(forKey: transcriptionModelKey)?.trimmingCharacters(in: .whitespaces) ?? ""
