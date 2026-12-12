@@ -788,6 +788,7 @@ private struct DraftRow: View {
                         case .header(let id):
                             value.headerID = id
                             value.newHeader = nil
+                            value.text = DraftHeaderIndex.strippingPlace(from: value.text, path: store.path(for: id))
                         case .topLevel:
                             value.headerID = nil
                             value.newHeader = nil

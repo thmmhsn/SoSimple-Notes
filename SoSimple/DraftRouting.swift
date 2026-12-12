@@ -52,8 +52,17 @@ enum DraftHeaderIndex {
     static func isHeader(_ item: OutlineItem, title: String, depth: Int) -> Bool {
         if !item.children.isEmpty { return true }
         if item.isComplete { return false }
-        return depth == 0 && title.count <= 60
+        if depth == 0 { return title.count <= 60 }
+        // An empty list such as "TODO" or "Ideas" is still a place to file things.
+        let titleWords = words(title)
+        return titleWords.count <= 3 && titleWords.contains { containerWords.contains($0) }
     }
+
+    /// Titles that name a list rather than a single note.
+    static let containerWords: Set<String> = [
+        "todo", "todos", "task", "tasks", "idea", "ideas", "notes", "backlog", "bugs", "inbox",
+        "later", "someday", "questions", "features", "issues", "links", "reading", "watchlist"
+    ]
 
     private static let stopWords: Set<String> = [
         "a", "an", "the", "to", "of", "in", "on", "for", "and", "or", "my", "our", "this", "that",
@@ -61,8 +70,92 @@ enum DraftHeaderIndex {
         "section", "page", "please", "um", "uh", "so", "just", "new"
     ]
 
+    /// Normalized words, with "to do", "to-dos" and "todo's" read as one word.
     static func words(_ text: String) -> [String] {
-        NoteNavigator.normalize(text).split(separator: " ").map(String.init)
+        mergeToDo(NoteNavigator.normalize(text).split(separator: " ").map(String.init))
+    }
+
+    private static func mergeToDo(_ words: [String]) -> [String] {
+        var result: [String] = []
+        var index = 0
+        while index < words.count {
+            if words[index] == "to", index + 1 < words.count, ["do", "dos"].contains(words[index + 1]) {
+                result.append("todo" + (words[index + 1] == "dos" ? "s" : ""))
+                index += 2
+            } else if words[index] == "todo", index + 1 < words.count, words[index + 1] == "s" {
+                result.append("todos")
+                index += 2
+            } else {
+                result.append(words[index])
+                index += 1
+            }
+        }
+        return result
+    }
+
+    /// Words that only lead into the note after the place is named: "… to-dos, and to-do
+    /// saying dark mode support".
+    private static let leadInWords: Set<String> = [
+        "and", "to", "the", "a", "an", "for", "in", "under", "into", "inside", "on", "add", "put", "save",
+        "file", "note", "saying", "says", "say", "that", "with", "item", "called", "named", "is", "it",
+        "colon", "um", "uh", "so", "okay", "ok", "please", "list", "my", "new", "of", "also", "then",
+        "another", "one", "entry", "write", "down", "remember", "reminder", "remind", "me"
+    ]
+
+    /// Removes the spoken place from the start of a note: when the text opens with words
+    /// from `path` (and lead-in words around them), the note starts at the first other word.
+    /// "Agent Conductor to-dos and to-do saying dark mode support" → "Dark mode support".
+    static func strippingPlace(from text: String, path: [String]) -> String {
+        let pathWords = Set(path.flatMap { words($0) }).subtracting(leadInWords)
+        guard !pathWords.isEmpty,
+              let regex = try? NSRegularExpression(pattern: "[\\p{L}\\p{N}]+(?:['’][\\p{L}]+)?")
+        else { return text }
+        let nsText = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+        let tokens = matches.map { (range: $0.range, word: NoteNavigator.normalize(nsText.substring(with: $0.range))) }
+
+        // Path words joined without a space in the title ("AgentConductor") are spoken as
+        // two ("agent conductor"); accept runs of tokens that join into a path word.
+        func pathMatchLength(at index: Int) -> Int {
+            var joined = ""
+            var best = 0
+            for length in 1...min(3, tokens.count - index) {
+                joined += tokens[index + length - 1].word.replacingOccurrences(of: " ", with: "")
+                // Single words match loosely ("todo" ↔ "todos"); joined ones must match
+                // the whole title word ("agent conductor" ↔ "agentconductor").
+                let matches = length == 1
+                    ? pathWords.contains { sameWord(joined, $0) }
+                    : pathWords.contains { $0 == joined || ($0.count >= 6 && InstructionSpellFixer.editDistance($0, joined, limit: 1) <= 1) }
+                if matches { best = length }
+            }
+            return best
+        }
+
+        var index = 0
+        var sawPlace = false
+        while index < tokens.count {
+            let word = tokens[index].word
+            if word == "to", index + 1 < tokens.count, ["do", "dos"].contains(tokens[index + 1].word) {
+                let merged = tokens[index + 1].word == "dos" ? "todos" : "todo"
+                if pathWords.contains(where: { sameWord(merged, $0) }) { sawPlace = true }
+                index += 2
+                continue
+            }
+            let length = pathMatchLength(at: index)
+            if length > 0 {
+                sawPlace = true
+                index += length
+            } else if leadInWords.contains(word) || ["do", "dos"].contains(word) && sawPlace {
+                index += 1
+            } else {
+                break
+            }
+        }
+        guard sawPlace, index > 0, index < tokens.count else { return text }
+        var rest = nsText.substring(from: tokens[index].range.location).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rest.isEmpty else { return text }
+        rest = rest.prefix(1).uppercased() + rest.dropFirst()
+        return rest
     }
 
     static func sameWord(_ a: String, _ b: String) -> Bool {
@@ -126,7 +219,7 @@ enum DraftHeaderIndex {
             let place = String(trimmed[..<colon])
             let note = trimmed[trimmed.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
             if !note.isEmpty, let header = confidentMatch(place, in: headers) {
-                return DraftRoute(text: note, headerID: header.id)
+                return DraftRoute(text: strippingPlace(from: note, path: header.path), headerID: header.id)
             }
         }
         let lowered = trimmed.lowercased()
@@ -166,12 +259,16 @@ struct DraftRoute: Equatable {
 enum OpenAISettings {
     static let transcriptionModelKey = "DraftsTranscriptionModel"
     static let routingModelKey = "DraftsRoutingModel"
-    static let defaultTranscriptionModel = "gpt-4o-mini-transcribe"
+    static let defaultTranscriptionModel = "gpt-transcribe"
+    /// Older speech models OpenAI is retiring; a saved choice of one uses the default instead.
+    static let retiredTranscriptionModels: Set<String> = [
+        "whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe"
+    ]
     static let defaultRoutingModel = "gpt-4.1-mini"
 
     static var transcriptionModel: String {
         let value = UserDefaults.standard.string(forKey: transcriptionModelKey)?.trimmingCharacters(in: .whitespaces) ?? ""
-        return value.isEmpty ? defaultTranscriptionModel : value
+        return value.isEmpty || retiredTranscriptionModels.contains(value) ? defaultTranscriptionModel : value
     }
 
     static var routingModel: String {
@@ -351,6 +448,7 @@ enum DraftRouter {
        - When no place is named, pick the header whose topic clearly fits ("app idea" → an Ideas or App ideas header).
        - When nothing fits but a parent clearly does, set `header` to that parent and `new_header` to a short title for a new header to create under it (e.g. "App ideas"). Use `new_header` with `header: null` for a new top-level header.
        - When you really can't tell, set both `header` and `new_header` to null. Never guess a random header.
+    Example: with headers "h4: Leap Studio › In development › AgentConductor" and "h5: Leap Studio › In development › AgentConductor › TODO", the input "Agent Conductor to-dos and to-do saying dark mode support" is one note: text "Dark mode support", header "h5". The place words never stay in the text.
     Use only refs you were given. If the list says some headers are not shown, call search_headers before deciding.
     Finish by calling file_notes exactly once with every note.
     """
@@ -458,8 +556,10 @@ enum DraftRouter {
                         let header = (note["header"] as? String).flatMap { headerByRef[$0] }
                         let newHeader = (note["new_header"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                         let hasNewHeader = !(newHeader?.isEmpty ?? true)
+                        // Small models sometimes leave the spoken place in the text.
+                        let placePath = (header?.path ?? []) + (hasNewHeader ? [newHeader ?? ""] : [])
                         return DraftRoute(
-                            text: text,
+                            text: DraftHeaderIndex.strippingPlace(from: text, path: placePath),
                             headerID: header?.id,
                             newHeader: hasNewHeader ? newHeader : nil,
                             isUnfiled: header == nil && !hasNewHeader

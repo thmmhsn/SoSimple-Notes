@@ -233,6 +233,19 @@ source += r'''
         precondition(toRoute == DraftRoute(text: "Buy milk", headerID: todos.id))
         precondition(DraftHeaderIndex.localRoute("random thought", headers: headers).isUnfiled)
 
+        let agentPath = ["Leap Studio*C", "In development", "AgentConductor", "TODO"]
+        precondition(DraftHeaderIndex.strippingPlace(
+            from: "Agent Conductor to-dos and to-do saying dark mode support", path: agentPath
+        ) == "Dark mode support")
+        precondition(DraftHeaderIndex.strippingPlace(from: "project todo buy milk", path: ["Company", "Project", "Todos"]) == "Buy milk")
+        precondition(DraftHeaderIndex.strippingPlace(from: "Fix the footer", path: ["Company", "Project", "Todos"]) == "Fix the footer",
+                     "Text that doesn't open with the place is left alone")
+        let emptyTodo = OutlineItem(title: "TODO")
+        let agent = OutlineItem(title: "AgentConductor", children: [emptyTodo, OutlineItem(title: "Website")])
+        let agentHeaders = DraftHeaderIndex.headers(in: [OutlineItem(title: "Leap Studio", children: [agent])])
+        precondition(agentHeaders.contains { $0.id == emptyTodo.id }, "An empty TODO list is a header")
+        precondition(DraftHeaderIndex.rank("agent conductor to-dos", in: agentHeaders).first?.header.id == emptyTodo.id)
+
         let draftStore = OutlineStore(testItems: draftTree)
         func grouped<T>(_ body: () -> T) -> T {
             testUndoManager.beginUndoGrouping()
