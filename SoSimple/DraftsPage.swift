@@ -66,8 +66,9 @@ struct DraftsPage: View {
 
     @ObservedObject private var drafts = DraftStore.shared
     @StateObject private var listener = DraftListener()
-    /// The user turned the microphone off on this page.
-    @State private var isMuted = false
+    /// Where the current recording goes: the draft open when it started, or nil for a
+    /// new draft.
+    @State private var recordingTarget: DraftFocus?
     @State private var hasAPIKey = OpenAISettings.hasAPIKey
     @State private var typedDraft = ""
     @State private var errorMessage: String?
@@ -108,28 +109,30 @@ struct DraftsPage: View {
                 .padding(24)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             }
+            // Room for the floating mic button.
+            .contentMargins(.bottom, 80, for: .scrollContent)
         }
         .onChange(of: drafts.drafts) { _, _ in
             // The open draft was pushed or discarded: go back to the list.
             if let focus, drafts.bullets(at: focus) == nil { self.focus = nil }
         }
+        .overlay(alignment: .bottom) {
+            micButton
+                .padding(.bottom, 20)
+        }
         .surfaceBackground(.editor)
         .onAppear {
             listener.onUtterance = { url in transcribe(url) }
-            updateListening()
         }
+        // Leaving the page or the app ends the recording; what was said is kept.
         .onDisappear { listener.stop(flush: true) }
-        .onChange(of: isMuted) { _, _ in updateListening() }
         .onReceive(NotificationCenter.default.publisher(for: .openAIKeyChanged)) { _ in
             hasAPIKey = OpenAISettings.hasAPIKey
-            updateListening()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             hasAPIKey = OpenAISettings.hasAPIKey
-            updateListening()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-            // The microphone only stays on while Subnote is in front.
             listener.stop(flush: true)
         }
         .onExitCommand(perform: goBack)
@@ -150,14 +153,47 @@ struct DraftsPage: View {
         }
     }
 
-    /// Listens whenever the page is showing, Subnote is in front, a key is set and the
-    /// user hasn't muted it.
-    private func updateListening() {
-        if hasAPIKey && !isMuted && NSApp.isActive {
-            Task { await listener.start() }
-        } else {
+    /// Push to talk: click to start, click again to stop. The whole recording becomes
+    /// one draft, or one bullet when a draft is open.
+    private func toggleRecording() {
+        guard hasAPIKey else { return }
+        if listener.isListening {
             listener.stop(flush: true)
+        } else {
+            recordingTarget = focus
+            errorMessage = nil
+            Task { await listener.start() }
         }
+    }
+
+    private var micButton: some View {
+        let isRecording = listener.isListening
+        return Button(action: toggleRecording) {
+            ZStack {
+                if isRecording {
+                    Circle()
+                        .fill(Color.red.opacity(0.25))
+                        .frame(width: 52, height: 52)
+                        .scaleEffect(1 + CGFloat(listener.level) * 0.45)
+                        .animation(.easeOut(duration: 0.1), value: listener.level)
+                }
+                Circle()
+                    .fill(isRecording ? Color.red : Color.accentColor)
+                    .frame(width: 52, height: 52)
+                Image(systemName: isRecording ? "stop.fill" : "mic.fill")
+                    .font(.system(size: isRecording ? 17 : 20, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!hasAPIKey)
+        .opacity(hasAPIKey ? 1 : 0.4)
+        .keyboardShortcut("r", modifiers: [.command, .shift])
+        .help(!hasAPIKey
+              ? "Add an OpenAI API key in Settings to record"
+              : isRecording ? "Stop and transcribe (⇧⌘R)" : (focus == nil ? "Record a draft (⇧⌘R)" : "Record a bullet (⇧⌘R)"))
     }
 
     // MARK: Header
@@ -208,43 +244,10 @@ struct DraftsPage: View {
                     .buttonStyle(.borderless)
                     .help("Push every draft that has a place")
             }
-            listeningIndicator
         }
         .font(.system(size: 12))
         .padding(.horizontal, 20)
         .padding(.vertical, 7)
-    }
-
-    @ViewBuilder
-    private var listeningIndicator: some View {
-        if hasAPIKey {
-            Button {
-                isMuted.toggle()
-            } label: {
-                HStack(spacing: 5) {
-                    if listener.isListening {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 7, height: 7)
-                            .scaleEffect(listener.isHearingSpeech ? 1 + CGFloat(listener.level) * 0.6 : 1)
-                            .animation(.easeOut(duration: 0.1), value: listener.level)
-                        Text(listener.isHearingSpeech ? "Hearing you…" : "Listening")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Image(systemName: "mic.slash")
-                            .foregroundStyle(.secondary)
-                        Text(isMuted ? "Paused" : "Not listening")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(Color.primary.opacity(0.06)))
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .help(isMuted ? "Resume listening" : "Pause listening")
-        }
     }
 
     // MARK: Body parts
@@ -347,7 +350,7 @@ struct DraftsPage: View {
         }
         typingRow(headers: headers)
         if (drafts.bullets(at: focus) ?? []).isEmpty {
-            Text("Keep talking. Each pause adds a bullet here.")
+            Text("Click the mic, say a bullet, and click again to add it here.")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
                 .padding(.leading, 42)
@@ -364,8 +367,8 @@ struct DraftsPage: View {
                 .frame(width: 34, height: 34)
             TextField(
                 focus != nil
-                    ? (hasAPIKey ? "Speak, or type a bullet…" : "Type a bullet…")
-                    : (hasAPIKey ? "Speak, or type a draft…" : "Type a draft, e.g. “website todo: fix the footer”"),
+                    ? "Type a bullet…"
+                    : "Type a draft, e.g. “website todo: fix the footer”",
                 text: $typedDraft,
                 axis: .vertical
             )
@@ -379,7 +382,7 @@ struct DraftsPage: View {
     }
 
     private var emptyHint: some View {
-        Text("Just talk. Each time you pause, what you said becomes a draft and is sorted under the right note: “Acme website todo, fix the footer” or “app idea, offline mode”. Check it, then push it into place.")
+        Text("Click the mic (⇧⌘R), say a thought, and click again. It becomes one draft, sorted under the right note: “Acme website todo, fix the footer” or “app idea, offline mode”. Check it, then push it into place.")
             .font(.system(size: 13))
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
@@ -406,8 +409,9 @@ struct DraftsPage: View {
 
     private func transcribe(_ url: URL) {
         let headers = DraftHeaderIndex.headers(in: store.items)
-        // Speech goes where you are: into the open draft as a bullet, or a new draft.
-        let target = focus
+        // Speech goes where you were when recording started: into that draft as a
+        // bullet, or a new draft.
+        let target = recordingTarget
         let currentID = currentItemID
         Task {
             let message: String?

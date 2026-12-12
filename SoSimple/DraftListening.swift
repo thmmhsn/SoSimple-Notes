@@ -34,8 +34,9 @@ enum DraftListenerError: LocalizedError, Equatable {
 
 // MARK: - Utterance capture
 
-/// Listens to the microphone and cuts speech into utterances at pauses (simple voice
-/// activity detection on the input level). Runs on the audio thread, so it is
+/// Records the microphone as utterances. In push-to-talk mode (the default) everything
+/// between start and stop is one utterance; otherwise speech is cut at pauses (simple
+/// voice activity detection on the input level). Runs on the audio thread, so it is
 /// deliberately not main-actor isolated.
 nonisolated final class UtteranceCapture: @unchecked Sendable {
     static let sampleRate: Double = 16_000
@@ -44,8 +45,8 @@ nonisolated final class UtteranceCapture: @unchecked Sendable {
     var endOfUtteranceSilence: Double = 1.4
     /// Shorter bursts (a cough, a click) are dropped.
     var minimumSpeech: Double = 0.35
-    /// Long monologues are cut here so each request stays small.
-    var maximumUtterance: Double = 90
+    /// Long recordings are cut here so each upload stays well under OpenAI's 25 MB limit.
+    var maximumUtterance: Double = 600
     /// Audio kept from just before speech starts, so the first word isn't clipped.
     var preRoll: Double = 0.35
 
@@ -61,6 +62,8 @@ nonisolated final class UtteranceCapture: @unchecked Sendable {
 
     private let onLevel: @Sendable (Float, Bool) -> Void
     private let onUtterance: @Sendable ([Float]) -> Void
+    /// Cut at pauses instead of keeping the whole recording as one utterance.
+    private let splitsAtPauses: Bool
 
     private var noiseFloor: Float = -60
     private var preRollSamples: [Float] = []
@@ -73,9 +76,11 @@ nonisolated final class UtteranceCapture: @unchecked Sendable {
     ///   - onLevel: input level 0…1 and whether speech is being heard.
     ///   - onUtterance: 16 kHz mono samples of one finished utterance.
     init(
+        splitsAtPauses: Bool = false,
         onLevel: @escaping @Sendable (Float, Bool) -> Void,
         onUtterance: @escaping @Sendable ([Float]) -> Void
     ) {
+        self.splitsAtPauses = splitsAtPauses
         self.onLevel = onLevel
         self.onUtterance = onUtterance
     }
@@ -103,7 +108,7 @@ nonisolated final class UtteranceCapture: @unchecked Sendable {
         isRunning = false
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
-        if flush, isInUtterance { finishUtterance() }
+        if flush, isInUtterance || (!splitsAtPauses && !utterance.isEmpty) { finishUtterance() }
         reset()
     }
 
@@ -144,6 +149,22 @@ nonisolated final class UtteranceCapture: @unchecked Sendable {
         let decibels = 20 * log10(max(rms, 0.000_01))
         let threshold = max(noiseFloor + 12, -48)
         let isLoud = decibels > threshold
+
+        if !splitsAtPauses {
+            // Push to talk: keep everything until stopped. Pauses don't split it.
+            utterance.append(contentsOf: samples)
+            if isLoud {
+                voicedSeconds += duration
+            } else {
+                noiseFloor += 0.05 * (decibels - noiseFloor)
+                noiseFloor = min(max(noiseFloor, -75), -35)
+            }
+            onLevel(min(max((decibels + 55) / 50, 0), 1), isLoud)
+            if Double(utterance.count) / Self.sampleRate >= maximumUtterance {
+                finishUtterance()
+            }
+            return
+        }
 
         if !isInUtterance {
             // Follow the room's background level while nobody is talking.
@@ -224,8 +245,8 @@ nonisolated final class UtteranceCapture: @unchecked Sendable {
 
 // MARK: - Listener
 
-/// Keeps the microphone open while the Drafts page is showing and hands over each
-/// utterance as a WAV file.
+/// Push to talk for Drafts: `start` turns the microphone on, `stop` turns it off and
+/// hands over what was said as one WAV file.
 @MainActor
 final class DraftListener: ObservableObject {
     enum State: Equatable {
@@ -253,7 +274,7 @@ final class DraftListener: ObservableObject {
         weak var listener: DraftListener?
     }
 
-    func start() async {
+    func start(splitsAtPauses: Bool = false) async {
         guard capture == nil, !isStarting else { return }
         isStarting = true
         stopRequested = false
@@ -263,6 +284,7 @@ final class DraftListener: ObservableObject {
             guard !stopRequested else { return }
             let reference = WeakReference(listener: self)
             let capture = UtteranceCapture(
+                splitsAtPauses: splitsAtPauses,
                 onLevel: { level, hearing in
                     Task { @MainActor in
                         guard let listener = reference.listener, listener.capture != nil else { return }
