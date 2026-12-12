@@ -2975,8 +2975,8 @@ struct WorkspaceView: View {
     @State private var isSplitViewEnabled = false
     @State private var isPinnedSidebarEnabled = true
     @State private var isTaskSidebarEnabled = true
-    /// Which tab the right sidebar shows: Tasks or Drafts.
-    @AppStorage("subnote.rightSidebar.tab") private var rightSidebarTab = RightSidebarTab.tasks
+    /// The Drafts page is showing in place of the editor (opened from the left sidebar).
+    @State private var isDraftsPageOpen = false
     @State private var isSearchPresented = false
     @AppStorage("subnote.hideDone.global") private var hidesCompletedGlobally = false
     @State private var selectedSidebarTag: String?
@@ -3052,7 +3052,7 @@ struct WorkspaceView: View {
                     isSearchPresented = true
                 },
                 onToggleDrafts: {
-                    toggleDraftsTab()
+                    isDraftsPageOpen.toggle()
                 },
                 onPaneCommand: { kind in
                     sendToActivePane(PaneCommand(kind))
@@ -3071,6 +3071,10 @@ struct WorkspaceView: View {
                     PinnedSidebar(
                         store: store,
                         hidesCompletedItems: hidesCompletedGlobally,
+                        isDraftsOpen: isDraftsPageOpen,
+                        onOpenDrafts: {
+                            isDraftsPageOpen = true
+                        },
                         onOpenItem: { id in
                             openInActivePane(id)
                         }
@@ -3090,9 +3094,24 @@ struct WorkspaceView: View {
                 }
 
                 editorPanels
+                    .overlay {
+                        if isDraftsPageOpen {
+                            DraftsPage(
+                                store: store,
+                                currentItemID: activeAIItemID,
+                                onOpenItem: { id in
+                                    openInActivePane(id)
+                                },
+                                onClose: {
+                                    isDraftsPageOpen = false
+                                }
+                            )
+                        }
+                    }
                     // Floats over the editor so the editor keeps its full height and
                     // background; the outline adds bottom scroll margin to clear it.
                     .overlay(alignment: .bottom) {
+                        if !isDraftsPageOpen {
                         AIAgentBar(
                             store: store,
                             targetItemID: activeAIItemID,
@@ -3104,6 +3123,7 @@ struct WorkspaceView: View {
                                 }
                             }
                         )
+                        }
                     }
                     .workspacePanel()
                     .padding(.leading, isPinnedSidebarEnabled ? 0 : WorkspacePanelStyle.inset)
@@ -3112,28 +3132,13 @@ struct WorkspaceView: View {
             }
 
             if isTaskSidebarEnabled {
-                Group {
-                    switch rightSidebarTab {
-                    case .tasks:
-                        TagSidebar(
-                            store: store,
-                            selectedTag: $selectedSidebarTag,
-                            onOpenItem: { id in
-                                openInActivePane(id)
-                            },
-                            tabSwitcher: AnyView(RightSidebarTabSwitcher(selection: $rightSidebarTab))
-                        )
-                    case .drafts:
-                        DraftsPanel(
-                            store: store,
-                            currentItemID: activeAIItemID,
-                            onOpenItem: { id in
-                                openInActivePane(id)
-                            },
-                            tabSwitcher: AnyView(RightSidebarTabSwitcher(selection: $rightSidebarTab))
-                        )
+                TagSidebar(
+                    store: store,
+                    selectedTag: $selectedSidebarTag,
+                    onOpenItem: { id in
+                        openInActivePane(id)
                     }
-                }
+                )
                 .frame(width: 340)
                 .workspacePanel()
                 .padding(.trailing, WorkspacePanelStyle.inset)
@@ -3208,17 +3213,8 @@ struct WorkspaceView: View {
         }
     }
 
-    /// ⇧⌘D: show the Drafts tab, or go back to Tasks when it's already showing.
-    private func toggleDraftsTab() {
-        if isTaskSidebarEnabled, rightSidebarTab == .drafts {
-            rightSidebarTab = .tasks
-        } else {
-            isTaskSidebarEnabled = true
-            rightSidebarTab = .drafts
-        }
-    }
-
     private func openInActivePane(_ id: UUID) {
+        isDraftsPageOpen = false
         if isSplitViewEnabled, isSecondaryPaneActive {
             secondaryFocusRequest = id
         } else {
@@ -3246,7 +3242,7 @@ struct WorkspaceView: View {
             WindowControlButton(
                 systemImage: "checklist",
                 isActive: isTaskSidebarEnabled,
-                help: isTaskSidebarEnabled ? "Hide Tasks and Drafts (⌘I)" : "Show Tasks and Drafts (⌘I)"
+                help: isTaskSidebarEnabled ? "Hide Tasks (⌘I)" : "Show Tasks (⌘I)"
             ) {
                 isTaskSidebarEnabled.toggle()
             }
@@ -4243,11 +4239,17 @@ struct SpotlightSearchRow: View {
 struct PinnedSidebar: View {
     @ObservedObject var store: OutlineStore
     let hidesCompletedItems: Bool
+    var isDraftsOpen = false
+    var onOpenDrafts: () -> Void = {}
     let onOpenItem: (UUID) -> Void
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            DraftsSidebarRow(isOpen: isDraftsOpen, onOpen: onOpenDrafts)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 10)
+
             HStack(spacing: 8) {
                 Text("Pinned")
                     .font(.system(size: 11, weight: .semibold))
@@ -4324,8 +4326,6 @@ struct TagSidebar: View {
     @ObservedObject var store: OutlineStore
     @Binding var selectedTag: String?
     let onOpenItem: (UUID) -> Void
-    /// Shown in place of the "Tasks" title when the sidebar has tabs.
-    var tabSwitcher: AnyView? = nil
 
     @State private var paneID = UUID()
     @State private var editingItemID: UUID?
@@ -4353,14 +4353,10 @@ struct TagSidebar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                if let tabSwitcher {
-                    tabSwitcher
-                } else {
-                    Text("Tasks")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                }
+                Text("Tasks")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
 
                 Spacer(minLength: 8)
 

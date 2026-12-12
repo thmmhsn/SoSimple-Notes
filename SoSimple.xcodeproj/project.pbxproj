@@ -10,8 +10,8 @@
 		C0DE00000000000000000011 /* OutlineCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE00000000000000000003 /* OutlineCore.swift */; };
 		C0DE00000000000000000012 /* PhoneViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE00000000000000000004 /* PhoneViews.swift */; };
 		C0DE00000000000000000013 /* SubnoteIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE00000000000000000005 /* SubnoteIOSApp.swift */; };
-		C0DE00000000000000000015 /* SyncStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE00000000000000000008 /* SoSimple/SyncStatus.swift */; };
 		C0DE00000000000000000014 /* SoSimple/Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = C0DE00000000000000000007 /* SoSimple/Assets.xcassets */; };
+		C0DE00000000000000000015 /* SoSimple/SyncStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE00000000000000000008 /* SoSimple/SyncStatus.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -197,7 +197,7 @@
 				C0DE00000000000000000013 /* SubnoteIOSApp.swift in Sources */,
 				C0DE00000000000000000011 /* OutlineCore.swift in Sources */,
 				C0DE00000000000000000012 /* PhoneViews.swift in Sources */,
-				C0DE00000000000000000015 /* SyncStatus.swift in Sources */,
+				C0DE00000000000000000015 /* SoSimple/SyncStatus.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

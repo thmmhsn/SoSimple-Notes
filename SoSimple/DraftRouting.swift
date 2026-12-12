@@ -303,7 +303,7 @@ enum OpenAIClient {
         field("response_format", "json")
         if let prompt, !prompt.isEmpty { field("prompt", prompt) }
         let audio = try Data(contentsOf: fileURL)
-        body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(fileURL.lastPathComponent)\"\r\nContent-Type: audio/mp4\r\n\r\n".utf8))
+        body.append(Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(fileURL.lastPathComponent)\"\r\nContent-Type: \(fileURL.pathExtension.lowercased() == "wav" ? "audio/wav" : "audio/mp4")\r\n\r\n".utf8))
         body.append(audio)
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
         request.httpBody = body
