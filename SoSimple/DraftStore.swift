@@ -2,14 +2,12 @@
 //  DraftsPanel.swift
 //  SoSimple
 //
-//  Drafts storage, the path picker and the Drafts settings. Drafts are thoughts captured
-//  without going to the right place in the outline first; see DraftsPage.swift.
+//  Draft storage, shared by the Mac and iPhone apps. Drafts are thoughts captured
+//  without going to the right place in the outline first.
 //
 
-import AVFoundation
-import AppKit
 import Combine
-import SwiftUI
+import Foundation
 
 // MARK: - Drafts
 
@@ -134,230 +132,63 @@ final class DraftStore: ObservableObject {
     }
 }
 
-// MARK: - Path picker
-
-enum DraftPathChoice {
-    case header(UUID)
-    case topLevel
-    case newHeader(parentID: UUID?, title: String)
-}
-
-struct DraftPathPicker: View {
-    let headers: [DraftHeader]
-    @State var initialQuery: String
-    let onChoose: (DraftPathChoice) -> Void
-    @FocusState private var isSearchFocused: Bool
-
-    private var query: String { initialQuery }
-
-    private var results: [DraftHeader] {
-        let trimmed = query.trimmingCharacters(in: .whitespaces)
-        if trimmed.isEmpty { return Array(headers.prefix(200)) }
-        return DraftHeaderIndex.rank(trimmed, in: headers, limit: 40).map(\.header)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            TextField("Search headers, e.g. “acme todo”", text: $initialQuery)
-                .textFieldStyle(.roundedBorder)
-                .focused($isSearchFocused)
-                .padding(10)
-                .onSubmit {
-                    if let first = results.first { onChoose(.header(first.id)) }
-                }
-            Divider()
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    if query.trimmingCharacters(in: .whitespaces).isEmpty {
-                        row(title: "Top level", subtitle: nil, systemImage: "house") { onChoose(.topLevel) }
-                    }
-                    ForEach(results) { header in
-                        row(
-                            title: header.title,
-                            subtitle: header.path.dropLast().joined(separator: " › "),
-                            systemImage: "folder"
-                        ) {
-                            onChoose(.header(header.id))
-                        }
-                    }
-                    let newTitle = query.trimmingCharacters(in: .whitespaces)
-                    if !newTitle.isEmpty {
-                        Divider().padding(.vertical, 4)
-                        row(title: "New top-level header “\(newTitle)”", subtitle: nil, systemImage: "plus") {
-                            onChoose(.newHeader(parentID: nil, title: newTitle))
-                        }
-                        if results.isEmpty {
-                            Text("No header matches. Create one, or search with other words.")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
+extension DraftStore {
+    /// Transcribes a recording and sorts the text into drafts. The audio file is deleted
+    /// afterwards. Returns an error message to show, if any.
+    func transcribeAndSubmit(_ url: URL, headers: [DraftHeader], currentID: UUID?) async -> String? {
+        let placeholderID = addPlaceholder(Self.transcribingText)
+        defer { try? FileManager.default.removeItem(at: url) }
+        // Header titles help the transcriber spell names the way the outline does.
+        let vocabulary = Array(Set(headers.map(\.title))).sorted().prefix(80).joined(separator: ", ")
+        do {
+            let text = try await OpenAIClient.transcribe(
+                fileURL: url,
+                prompt: vocabulary.isEmpty ? nil : "Quick notes filed under headers such as: \(vocabulary)."
+            )
+            guard !text.isEmpty else {
+                remove(placeholderID)
+                return nil
             }
-            .frame(height: 280)
+            await submit(text, replacing: placeholderID, headers: headers, currentID: currentID)
+            return nil
+        } catch {
+            remove(placeholderID)
+            return error.localizedDescription
         }
-        .frame(width: 320)
-        .onAppear { isSearchFocused = true }
     }
 
-    private func row(title: String, subtitle: String?, systemImage: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: systemImage)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 16)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
-                    if let subtitle, !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.head)
-                    }
-                }
-                Spacer(minLength: 0)
+    /// Pushes a draft with `insert` (the outline store's `pushDraft`) and removes it.
+    /// Extra lines become subnotes of the first. Returns the pushed title and the note it
+    /// landed in, or nil when it couldn't be pushed (the draft then explains why).
+    func push(
+        _ draft: NoteDraft,
+        using insert: (OutlineItem, UUID?, String?) -> Result<UUID?, Error>
+    ) -> (title: String, landedIn: UUID?, noteID: UUID)? {
+        guard !draft.isSorting, !draft.isUnfiled else { return nil }
+        let lines = draft.text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard let title = lines.first else {
+            update(draft.id) { $0.notice = "The draft is empty." }
+            return nil
+        }
+        let note = OutlineItem(title: title, children: lines.dropFirst().map { OutlineItem(title: $0) })
+        switch insert(note, draft.headerID, draft.newHeader) {
+        case .success(let landedIn):
+            remove(draft.id)
+            return (title, landedIn, note.id)
+        case .failure:
+            update(draft.id) {
+                $0.headerID = nil
+                $0.isUnfiled = true
+                $0.notice = "That place no longer exists. Pick another one."
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(DraftPickerRowStyle())
-    }
-}
-
-private struct DraftPickerRowStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        DraftPickerRow(configuration: configuration)
-    }
-
-    private struct DraftPickerRow: View {
-        let configuration: ButtonStyleConfiguration
-        @State private var isHovering = false
-
-        var body: some View {
-            configuration.label
-                .background(Color.primary.opacity(configuration.isPressed ? 0.12 : (isHovering ? 0.07 : 0)))
-                .onHover { isHovering = $0 }
+            return nil
         }
     }
 }
-
-// MARK: - Settings
 
 extension Notification.Name {
     static let openAIKeyChanged = Notification.Name("SoSimpleOpenAIKeyChanged")
-}
-
-struct DraftsSettingsView: View {
-    @State private var keyInput = ""
-    @State private var hasSavedKey = OpenAIKeychain.read() != nil
-    @State private var keyStatus: String?
-    @State private var keyStatusIsError = false
-    @State private var isChecking = false
-    @AppStorage(OpenAISettings.transcriptionModelKey) private var transcriptionModel = ""
-    @AppStorage(OpenAISettings.routingModelKey) private var routingModel = ""
-
-    private var usesEnvironmentKey: Bool {
-        !hasSavedKey && OpenAISettings.apiKey != nil
-    }
-
-    var body: some View {
-        Form {
-            Section {
-                if hasSavedKey {
-                    LabeledContent("API key") {
-                        HStack(spacing: 8) {
-                            Circle().fill(.green).frame(width: 8, height: 8)
-                            Text("Saved in Keychain")
-                            Button("Check") { check() }
-                                .disabled(isChecking)
-                            Button("Remove", role: .destructive) { removeKey() }
-                        }
-                    }
-                } else {
-                    SecureField("API key", text: $keyInput, prompt: Text("sk-…"))
-                        .onSubmit { saveKey() }
-                    HStack {
-                        if usesEnvironmentKey {
-                            Text("Using OPENAI_API_KEY from the environment.")
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("Save Key") { saveKey() }
-                            .disabled(keyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isChecking)
-                    }
-                }
-                if isChecking {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text("Checking key…").foregroundStyle(.secondary)
-                    }
-                } else if let keyStatus {
-                    Text(keyStatus)
-                        .foregroundStyle(keyStatusIsError ? .red : .secondary)
-                }
-            } header: {
-                Text("OpenAI")
-            } footer: {
-                Text("Drafts sends your recording to OpenAI to transcribe it, and the draft text plus your header titles to pick where it goes. Get a key at platform.openai.com. The key is stored in your Mac's Keychain.")
-                    .foregroundStyle(.secondary)
-            }
-
-            Section {
-                TextField("Transcription", text: $transcriptionModel, prompt: Text(OpenAISettings.defaultTranscriptionModel))
-                TextField("Sorting", text: $routingModel, prompt: Text(OpenAISettings.defaultRoutingModel))
-            } header: {
-                Text("Models")
-            } footer: {
-                Text("Sorting uses a small, fast model with function calls. Leave empty for the defaults.")
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .formStyle(.grouped)
-        .frame(width: 520)
-        .frame(minHeight: 360)
-    }
-
-    private func saveKey() {
-        let key = keyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return }
-        guard OpenAIKeychain.save(key) else {
-            keyStatus = "Couldn't save the key to the Keychain."
-            keyStatusIsError = true
-            return
-        }
-        keyInput = ""
-        hasSavedKey = true
-        NotificationCenter.default.post(name: .openAIKeyChanged, object: nil)
-        check()
-    }
-
-    private func removeKey() {
-        OpenAIKeychain.delete()
-        hasSavedKey = false
-        keyStatus = nil
-        NotificationCenter.default.post(name: .openAIKeyChanged, object: nil)
-    }
-
-    private func check() {
-        isChecking = true
-        keyStatus = nil
-        Task {
-            do {
-                try await OpenAIClient.verifyKey()
-                keyStatus = "The key works."
-                keyStatusIsError = false
-            } catch {
-                keyStatus = error.localizedDescription
-                keyStatusIsError = true
-            }
-            isChecking = false
-        }
-    }
 }

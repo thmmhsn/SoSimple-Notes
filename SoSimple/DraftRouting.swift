@@ -13,6 +13,60 @@
 import Foundation
 import Security
 
+// MARK: - Text helpers
+
+/// Word matching shared by the Mac and iPhone apps (same rules as the note navigator).
+enum DraftText {
+    static func normalize(_ text: String) -> String {
+        let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        var result = ""
+        var lastWasSpace = true
+        for scalar in folded.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                result.unicodeScalars.append(scalar)
+                lastWasSpace = false
+            } else if !lastWasSpace {
+                result.append(" ")
+                lastWasSpace = true
+            }
+        }
+        // Speech gives "q three", titles say "Q3": spell numbers as digits on both sides.
+        return result.trimmingCharacters(in: .whitespaces)
+            .split(separator: " ")
+            .map { numberWords[String($0)] ?? String($0) }
+            .joined(separator: " ")
+    }
+
+    private static let numberWords = [
+        "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6",
+        "seven": "7", "eight": "8", "nine": "9", "ten": "10", "eleven": "11", "twelve": "12",
+        "first": "1", "second": "2", "third": "3"
+    ]
+
+    /// Damerau–Levenshtein distance; stops early once every row exceeds `limit`.
+    static func editDistance(_ a: String, _ b: String, limit: Int = .max) -> Int {
+        let a = Array(a), b = Array(b)
+        if a.isEmpty { return b.count }
+        if b.isEmpty { return a.count }
+        var d = Array(repeating: Array(repeating: 0, count: b.count + 1), count: a.count + 1)
+        for i in 0...a.count { d[i][0] = i }
+        for j in 0...b.count { d[0][j] = j }
+        for i in 1...a.count {
+            var rowMin = Int.max
+            for j in 1...b.count {
+                let cost = a[i - 1] == b[j - 1] ? 0 : 1
+                d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+                if i > 1, j > 1, a[i - 1] == b[j - 2], a[i - 2] == b[j - 1] {
+                    d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
+                }
+                rowMin = min(rowMin, d[i][j])
+            }
+            if rowMin > limit { return rowMin }
+        }
+        return d[a.count][b.count]
+    }
+}
+
 // MARK: - Headers
 
 /// A note that other notes are filed under.
@@ -72,7 +126,7 @@ enum DraftHeaderIndex {
 
     /// Normalized words, with "to do", "to-dos" and "todo's" read as one word.
     static func words(_ text: String) -> [String] {
-        mergeToDo(NoteNavigator.normalize(text).split(separator: " ").map(String.init))
+        mergeToDo(DraftText.normalize(text).split(separator: " ").map(String.init))
     }
 
     private static func mergeToDo(_ words: [String]) -> [String] {
@@ -112,7 +166,7 @@ enum DraftHeaderIndex {
         else { return text }
         let nsText = text as NSString
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
-        let tokens = matches.map { (range: $0.range, word: NoteNavigator.normalize(nsText.substring(with: $0.range))) }
+        let tokens = matches.map { (range: $0.range, word: DraftText.normalize(nsText.substring(with: $0.range))) }
 
         // Path words joined without a space in the title ("AgentConductor") are spoken as
         // two ("agent conductor"); accept runs of tokens that join into a path word.
@@ -125,7 +179,7 @@ enum DraftHeaderIndex {
                 // the whole title word ("agent conductor" ↔ "agentconductor").
                 let matches = length == 1
                     ? pathWords.contains { sameWord(joined, $0) }
-                    : pathWords.contains { $0 == joined || ($0.count >= 6 && InstructionSpellFixer.editDistance($0, joined, limit: 1) <= 1) }
+                    : pathWords.contains { $0 == joined || ($0.count >= 6 && DraftText.editDistance($0, joined, limit: 1) <= 1) }
                 if matches { best = length }
             }
             return best
@@ -163,7 +217,7 @@ enum DraftHeaderIndex {
         // "todo" ↔ "todos", "idea" ↔ "ideas"
         if a.count >= 3, b.count >= 3, a.hasPrefix(b) || b.hasPrefix(a), abs(a.count - b.count) <= 2 { return true }
         if a.count >= 4, b.count >= 4, a.hasPrefix(b) || b.hasPrefix(a) { return true }
-        return a.count >= 5 && b.count >= 5 && InstructionSpellFixer.editDistance(a, b, limit: 1) <= 1
+        return a.count >= 5 && b.count >= 5 && DraftText.editDistance(a, b, limit: 1) <= 1
     }
 
     /// Headers whose path matches a spoken place, best first.
@@ -336,7 +390,7 @@ enum OpenAIError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingAPIKey:
-            return "Add an OpenAI API key in Settings (⌘,) › Drafts to use voice drafts."
+            return "Add an OpenAI API key in Drafts settings to use voice drafts."
         case .requestFailed(let message):
             return message
         case .invalidResponse:
@@ -371,7 +425,7 @@ enum OpenAIClient {
             let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             let message = (object?["error"] as? [String: Any])?["message"] as? String
             if status == 401 {
-                throw OpenAIError.requestFailed("OpenAI rejected the API key. Check it in Settings (⌘,) › Drafts.")
+                throw OpenAIError.requestFailed("OpenAI rejected the API key. Check it in Drafts settings.")
             }
             throw OpenAIError.requestFailed(message ?? "OpenAI request failed (HTTP \(status)).")
         }

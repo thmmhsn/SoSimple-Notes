@@ -675,6 +675,52 @@ final class OutlineStore: ObservableObject {
         searchResultsCache = nil
     }
 
+    /// Files a pushed draft: appends `note` under `parentID` (nil for the top level),
+    /// inside a header titled `newHeader` when given (reusing a same-named one). One
+    /// undoable step. Returns the id of the header the note landed in (nil at the top
+    /// level), or `.failure` when the parent no longer exists.
+    func pushDraft(_ note: OutlineItem, under parentID: UUID?, newHeader: String?) -> Result<UUID?, Error> {
+        struct MissingParent: Error {}
+        var landedIn: UUID? = parentID
+        var updated = items
+        func append(into children: inout [OutlineItem]) {
+            let headerTitle = newHeader?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !headerTitle.isEmpty else {
+                children.append(note)
+                return
+            }
+            if let index = children.firstIndex(where: {
+                $0.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .compare(headerTitle, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+            }) {
+                children[index].isExpanded = true
+                children[index].children.append(note)
+                landedIn = children[index].id
+            } else {
+                let header = OutlineItem(title: headerTitle, children: [note])
+                children.append(header)
+                landedIn = header.id
+            }
+        }
+        if let parentID {
+            let found = update(parentID, in: &updated) { parent in
+                parent.isExpanded = true
+                append(into: &parent.children)
+            }
+            guard found else { return .failure(MissingParent()) }
+        } else {
+            append(into: &updated)
+        }
+        recordUndoSnapshot()
+        items = updated
+        return .success(landedIn)
+    }
+
+    /// Titles from the top level down to `id`, or empty when the note doesn't exist.
+    func titlePath(to id: UUID) -> [String] {
+        navigationPath(to: id).map { title(for: $0) }
+    }
+
     func copyableItems(for ids: Set<UUID>) -> [OutlineItem] {
         guard !ids.isEmpty else { return [] }
         var copiedItems: [OutlineItem] = []

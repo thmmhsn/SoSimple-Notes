@@ -22,6 +22,7 @@ struct SubnoteIOSApp: App {
 private enum PhoneTab: Hashable {
     case notes
     case tasks
+    case drafts
 }
 
 struct PhoneWorkspaceView: View {
@@ -30,6 +31,7 @@ struct PhoneWorkspaceView: View {
     @State private var notesNavigationPath = [PhoneNotesRoute]()
     @AppStorage("subnote.hideDone.global") private var globalHideDone = false
     @State private var isSearchPresented = false
+    @ObservedObject private var draftStore = DraftStore.shared
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -53,6 +55,17 @@ struct PhoneWorkspaceView: View {
                 Label("Tasks", systemImage: "checklist")
             }
             .tag(PhoneTab.tasks)
+
+            PhoneDraftsView(
+                store: store,
+                isActive: selectedTab == .drafts,
+                onOpenItem: openItem
+            )
+            .tabItem {
+                Label("Drafts", systemImage: "waveform")
+            }
+            .badge(draftStore.drafts.count)
+            .tag(PhoneTab.drafts)
         }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $isSearchPresented) {
