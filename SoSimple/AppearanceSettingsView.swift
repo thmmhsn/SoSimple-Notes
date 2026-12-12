@@ -286,6 +286,8 @@ struct SubnoteSettingsView: View {
                 .tabItem { Label("Appearance", systemImage: "paintpalette") }
             AISettingsView()
                 .tabItem { Label("AI", systemImage: "sparkles") }
+            DraftsSettingsView()
+                .tabItem { Label("Drafts", systemImage: "tray.and.arrow.down") }
         }
     }
 }

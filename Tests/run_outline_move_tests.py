@@ -209,6 +209,55 @@ source += r'''
         precondition(aiStore.items == [added])
         aiStore.flashHighlight([added.id])
         precondition(aiStore.highlightedItemIDs == [added.id])
+
+        // Drafts: headers vs notes, path matching, pushing.
+        let todos = OutlineItem(title: "Todos", children: [OutlineItem(title: "Fix footer")])
+        let otherTodos = OutlineItem(title: "Todos", children: [OutlineItem(title: "Call bank")])
+        let project = OutlineItem(title: "Project", children: [todos, OutlineItem(title: "Spec draft")])
+        let other = OutlineItem(title: "Other", children: [otherTodos])
+        let company = OutlineItem(title: "Company", children: [project, other])
+        let ideas = OutlineItem(title: "Ideas", children: [OutlineItem(title: "Dark mode")])
+        let draftTree = [company, ideas, OutlineItem(title: "Done thing", isComplete: true)]
+        let headers = DraftHeaderIndex.headers(in: draftTree)
+        let headerIDs = Set(headers.map(\.id))
+        precondition(headerIDs == [company.id, project.id, todos.id, other.id, otherTodos.id, ideas.id],
+                     "Only notes with subnotes and open top-level notes are headers")
+        precondition(DraftHeaderIndex.rank("project todo", in: headers).first?.header.id == todos.id,
+                     "project todo files into Project › Todos")
+        precondition(DraftHeaderIndex.rank("other todos", in: headers).first?.header.id == otherTodos.id)
+        precondition(DraftHeaderIndex.confidentMatch("todo", in: headers) == nil, "Ambiguous todo isn't auto-filed")
+        precondition(DraftHeaderIndex.confidentMatch("project todo", in: headers)?.id == todos.id)
+        let colonRoute = DraftHeaderIndex.localRoute("project todo: buy milk", headers: headers)
+        precondition(colonRoute == DraftRoute(text: "buy milk", headerID: todos.id))
+        let toRoute = DraftHeaderIndex.localRoute("add buy milk to project todos", headers: headers)
+        precondition(toRoute == DraftRoute(text: "Buy milk", headerID: todos.id))
+        precondition(DraftHeaderIndex.localRoute("random thought", headers: headers).isUnfiled)
+
+        let draftStore = OutlineStore(testItems: draftTree)
+        func grouped<T>(_ body: () -> T) -> T {
+            testUndoManager.beginUndoGrouping()
+            defer { testUndoManager.endUndoGrouping() }
+            return body()
+        }
+        let pushed = OutlineItem(title: "Buy milk")
+        guard case .success(let landed) = grouped({ draftStore.pushDraft(pushed, under: todos.id, newHeader: nil) }) else {
+            preconditionFailure("Push into an existing header")
+        }
+        precondition(landed == todos.id)
+        precondition(draftStore.item(for: todos.id)?.children.last?.id == pushed.id)
+        let idea = OutlineItem(title: "Offline mode")
+        guard case .success(let newHeaderID) = grouped({ draftStore.pushDraft(idea, under: nil, newHeader: "App ideas") }),
+              let newHeaderID else { preconditionFailure("Push with a new header") }
+        precondition(draftStore.item(for: newHeaderID)?.children.map(\.id) == [idea.id])
+        let second = OutlineItem(title: "Widgets")
+        guard case .success(let reusedID) = grouped({ draftStore.pushDraft(second, under: nil, newHeader: "app ideas") }) else {
+            preconditionFailure("Push into a reused header")
+        }
+        precondition(reusedID == newHeaderID, "Same-named new header is reused")
+        guard case .failure = grouped({ draftStore.pushDraft(OutlineItem(title: "Lost"), under: UUID(), newHeader: nil) }) else {
+            preconditionFailure("Push into a missing parent fails")
+        }
+
         print("Outline move and AI change regression checks passed")
     }
 }
@@ -223,5 +272,6 @@ with tempfile.TemporaryDirectory(prefix='outline-move-tests-') as directory:
                     str(root / 'SoSimple/NoteAgent.swift'),
                     str(root / 'SoSimple/NoteNavigator.swift'),
                     str(root / 'SoSimple/InstructionSpellFixer.swift'),
+                    str(root / 'SoSimple/DraftRouting.swift'),
                     '-o', str(path / 'tests')], check=True)
     subprocess.run([str(path / 'tests')], check=True)

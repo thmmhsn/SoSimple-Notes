@@ -1069,6 +1069,45 @@ final class OutlineStore: ObservableObject {
         items = replacement
     }
 
+    /// Files a pushed draft: appends `note` under `parentID` (nil for the top level),
+    /// inside a header titled `newHeader` when given (reusing a same-named one). One
+    /// undoable step. Returns the id of the header the note landed in (nil at the top
+    /// level), or `.failure` when the parent no longer exists.
+    func pushDraft(_ note: OutlineItem, under parentID: UUID?, newHeader: String?) -> Result<UUID?, Error> {
+        struct MissingParent: Error {}
+        var landedIn: UUID? = parentID
+        let didPush = mutateAtomically(actionName: "Push Draft") { source in
+            func append(into children: inout [OutlineItem]) {
+                let headerTitle = newHeader?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !headerTitle.isEmpty else {
+                    children.append(note)
+                    return
+                }
+                if let index = children.firstIndex(where: {
+                    $0.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .compare(headerTitle, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+                }) {
+                    children[index].isExpanded = true
+                    children[index].children.append(note)
+                    landedIn = children[index].id
+                } else {
+                    let header = OutlineItem(title: headerTitle, children: [note])
+                    children.append(header)
+                    landedIn = header.id
+                }
+            }
+            guard let parentID else {
+                append(into: &source)
+                return true
+            }
+            return update(parentID, in: &source) { parent in
+                parent.isExpanded = true
+                append(into: &parent.children)
+            }
+        }
+        return didPush ? .success(landedIn) : .failure(MissingParent())
+    }
+
     /// Notes the AI just changed. Rows draw a marker behind their text while their id
     /// is in here, then fade it out.
     @Published private(set) var highlightedItemIDs: Set<UUID> = []
@@ -2936,6 +2975,7 @@ struct WorkspaceView: View {
     @State private var isSplitViewEnabled = false
     @State private var isPinnedSidebarEnabled = true
     @State private var isTaskSidebarEnabled = true
+    @AppStorage("subnote.drafts.visible") private var isDraftsPanelEnabled = false
     @State private var isSearchPresented = false
     @AppStorage("subnote.hideDone.global") private var hidesCompletedGlobally = false
     @State private var selectedSidebarTag: String?
@@ -3010,6 +3050,9 @@ struct WorkspaceView: View {
                 onOpenSearch: {
                     isSearchPresented = true
                 },
+                onToggleDrafts: {
+                    isDraftsPanelEnabled.toggle()
+                },
                 onPaneCommand: { kind in
                     sendToActivePane(PaneCommand(kind))
                 }
@@ -3065,6 +3108,23 @@ struct WorkspaceView: View {
                     .padding(.leading, isPinnedSidebarEnabled ? 0 : WorkspacePanelStyle.inset)
                     .padding(.trailing, WorkspacePanelStyle.inset)
                     .padding(.vertical, WorkspacePanelStyle.inset)
+            }
+
+            if isDraftsPanelEnabled {
+                DraftsPanel(
+                    store: store,
+                    currentItemID: activeAIItemID,
+                    onOpenItem: { id in
+                        openInActivePane(id)
+                    },
+                    onClose: {
+                        isDraftsPanelEnabled = false
+                    }
+                )
+                .frame(width: 340)
+                .workspacePanel()
+                .padding(.trailing, WorkspacePanelStyle.inset)
+                .padding(.vertical, WorkspacePanelStyle.inset)
             }
 
             if isTaskSidebarEnabled {
@@ -3180,6 +3240,14 @@ struct WorkspaceView: View {
                 help: isTaskSidebarEnabled ? "Hide Tasks (⌘I)" : "Show Tasks (⌘I)"
             ) {
                 isTaskSidebarEnabled.toggle()
+            }
+
+            WindowControlButton(
+                systemImage: "tray.and.arrow.down",
+                isActive: isDraftsPanelEnabled,
+                help: isDraftsPanelEnabled ? "Hide Drafts (⇧⌘D)" : "Show Drafts (⇧⌘D)"
+            ) {
+                isDraftsPanelEnabled.toggle()
             }
 
             WindowControlButton(
@@ -6966,6 +7034,7 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
     let onTogglePinnedSidebar: () -> Void
     let onToggleTaskSidebar: () -> Void
     let onOpenSearch: () -> Void
+    var onToggleDrafts: () -> Void = {}
     var onPaneCommand: (PaneCommand.Kind) -> Void = { _ in }
 
     func makeNSView(context: Context) -> ReceiverView {
@@ -6975,6 +7044,7 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
         view.onTogglePinnedSidebar = onTogglePinnedSidebar
         view.onToggleTaskSidebar = onToggleTaskSidebar
         view.onOpenSearch = onOpenSearch
+        view.onToggleDrafts = onToggleDrafts
         view.onPaneCommand = onPaneCommand
         view.install()
         return view
@@ -6986,6 +7056,7 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
         view.onTogglePinnedSidebar = onTogglePinnedSidebar
         view.onToggleTaskSidebar = onToggleTaskSidebar
         view.onOpenSearch = onOpenSearch
+        view.onToggleDrafts = onToggleDrafts
         view.onPaneCommand = onPaneCommand
     }
 
@@ -6995,6 +7066,7 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
         var onTogglePinnedSidebar: (() -> Void)?
         var onToggleTaskSidebar: (() -> Void)?
         var onOpenSearch: (() -> Void)?
+        var onToggleDrafts: (() -> Void)?
         var onPaneCommand: ((PaneCommand.Kind) -> Void)?
         private var observers: [NSObjectProtocol] = []
         private var keyMonitor: Any?
@@ -7047,6 +7119,9 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
                 case 31: // O
                     self.onOpenSearch?()
                     return nil
+                case 2: // D
+                    self.onToggleDrafts?()
+                    return nil
                 case 5: // G
                     self.onPaneCommand?(.findPrevious)
                     return nil
@@ -7089,6 +7164,15 @@ struct WorkspaceCommandReceiver: NSViewRepresentable {
             ) { [weak self] _ in
                 guard let self, self.isActiveWindow else { return }
                 self.onToggleTaskSidebar?()
+            })
+
+            observers.append(NotificationCenter.default.addObserver(
+                forName: .toggleWorkspaceDrafts,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self, self.isActiveWindow else { return }
+                self.onToggleDrafts?()
             })
 
             observers.append(NotificationCenter.default.addObserver(
@@ -7137,6 +7221,7 @@ extension Notification.Name {
     static let openWorkspaceSearch = Notification.Name("SoSimpleOpenWorkspaceSearch")
     static let findInWorkspacePane = Notification.Name("SoSimpleFindInWorkspacePane")
     static let navigateWorkspacePane = Notification.Name("SoSimpleNavigateWorkspacePane")
+    static let toggleWorkspaceDrafts = Notification.Name("SoSimpleToggleWorkspaceDrafts")
 }
 
 #Preview {

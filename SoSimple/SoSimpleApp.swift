@@ -70,6 +70,11 @@ struct SoSimpleApp: App {
                     NotificationCenter.default.post(name: .toggleWorkspaceTaskSidebar, object: nil)
                 }
                 .keyboardShortcut("i", modifiers: .command)
+
+                Button("Toggle Drafts") {
+                    NotificationCenter.default.post(name: .toggleWorkspaceDrafts, object: nil)
+                }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
             }
         }
 
