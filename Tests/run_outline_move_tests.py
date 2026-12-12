@@ -271,6 +271,34 @@ source += r'''
             preconditionFailure("Push into a missing parent fails")
         }
 
+        // Draft bullets: brainstorm inside a draft, nested, pushed as subnotes.
+        let draftFile = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-\(UUID().uuidString).json")
+        let bulletDrafts = DraftStore(fileURL: draftFile)
+        let ideaDraftID = bulletDrafts.addPlaceholder("Offline mode")
+        bulletDrafts.update(ideaDraftID) { $0.isSorting = false; $0.headerID = todos.id }
+        let root = DraftFocus(draftID: ideaDraftID)
+        let syncID = bulletDrafts.addBullet("Sync later", at: root)!
+        bulletDrafts.addBullet("Cache pages", at: root)
+        bulletDrafts.addBullet("Use a queue", at: root.opening(syncID))
+        let pending = bulletDrafts.addBullet(DraftStore.transcribingText, at: root, isTranscribing: true)!
+        precondition(bulletDrafts.bullets(at: root.opening(syncID))?.map(\.text) == ["Use a queue"])
+        precondition(bulletDrafts.titles(for: root.opening(syncID)) == ["Offline mode", "Sync later"])
+        bulletDrafts.setTitle("Sync when online", at: root.opening(syncID))
+        precondition(bulletDrafts.draft(ideaDraftID)?.bulletCount == 4)
+        precondition(DraftStore(fileURL: draftFile).draft(ideaDraftID)?.bullets.map(\.text) == ["Sync when online", "Cache pages"],
+                     "Bullets persist; unfinished transcriptions don't")
+        bulletDrafts.removeBullet(pending, at: root)
+        let bulletStore = OutlineStore(testItems: draftTree)
+        testUndoManager.beginUndoGrouping()
+        let pushedDraft = bulletDrafts.push(bulletDrafts.draft(ideaDraftID)!, using: bulletStore.pushDraft)
+        testUndoManager.endUndoGrouping()
+        precondition(pushedDraft != nil && bulletDrafts.draft(ideaDraftID) == nil)
+        let pushedNote = bulletStore.item(for: pushedDraft!.noteID)!
+        precondition(pushedNote.title == "Offline mode")
+        precondition(pushedNote.children.map(\.title) == ["Sync when online", "Cache pages"])
+        precondition(pushedNote.children[0].children.map(\.title) == ["Use a queue"])
+        try? FileManager.default.removeItem(at: draftFile)
+
         print("Outline move and AI change regression checks passed")
     }
 }
@@ -286,5 +314,6 @@ with tempfile.TemporaryDirectory(prefix='outline-move-tests-') as directory:
                     str(root / 'SoSimple/NoteNavigator.swift'),
                     str(root / 'SoSimple/InstructionSpellFixer.swift'),
                     str(root / 'SoSimple/DraftRouting.swift'),
+                    str(root / 'SoSimple/DraftStore.swift'),
                     '-o', str(path / 'tests')], check=True)
     subprocess.run([str(path / 'tests')], check=True)

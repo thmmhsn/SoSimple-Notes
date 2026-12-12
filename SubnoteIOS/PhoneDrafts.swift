@@ -31,6 +31,8 @@ struct PhoneDraftsView: View {
     @State private var lastPushed: (title: String, id: UUID?)?
     @State private var pickTarget: DraftPickTarget?
     @State private var isSettingsPresented = false
+    /// Drafts and bullets opened, top down. Speech and typing go into the last one.
+    @State private var navigationPath: [DraftFocus] = []
     @FocusState private var isTypingFocused: Bool
 
     private var readyDrafts: [NoteDraft] {
@@ -38,7 +40,7 @@ struct PhoneDraftsView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navigationPath) {
             List {
                 notices
                 if drafts.drafts.isEmpty {
@@ -56,6 +58,7 @@ struct PhoneDraftsView: View {
                         PhoneDraftRow(
                             draft: draft,
                             store: store,
+                            onOpen: { navigationPath.append(DraftFocus(draftID: draft.id)) },
                             onPickPath: { pickTarget = DraftPickTarget(id: draft.id) },
                             onPush: { push(draft) }
                         )
@@ -83,8 +86,17 @@ struct PhoneDraftsView: View {
             .scrollContentBackground(.hidden)
             .background(Color.black)
             .scrollDismissesKeyboard(.interactively)
-            .safeAreaInset(edge: .bottom) { typingBar }
             .navigationTitle("Drafts")
+            .navigationDestination(for: DraftFocus.self) { focus in
+                PhoneDraftDetailView(
+                    focus: focus,
+                    store: store,
+                    listeningIndicator: AnyView(listeningIndicator),
+                    onOpen: { navigationPath.append($0) },
+                    onPickPath: { pickTarget = DraftPickTarget(id: focus.draftID) },
+                    onPush: { draft in push(draft) }
+                )
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     listeningIndicator
@@ -100,6 +112,13 @@ struct PhoneDraftsView: View {
                     }
                     .accessibilityLabel("Drafts settings")
                 }
+            }
+        }
+        .safeAreaInset(edge: .bottom) { typingBar }
+        .onChange(of: drafts.drafts) { _, _ in
+            // An open draft was pushed or discarded: drop it from the stack.
+            if let index = navigationPath.firstIndex(where: { drafts.bullets(at: $0) == nil }) {
+                navigationPath.removeSubrange(index...)
             }
         }
         .sheet(item: $pickTarget) { target in
@@ -236,7 +255,13 @@ struct PhoneDraftsView: View {
 
     private var typingBar: some View {
         HStack(alignment: .bottom, spacing: 10) {
-            TextField(hasAPIKey ? "Speak, or type a draft…" : "Type a draft…", text: $typedDraft, axis: .vertical)
+            TextField(
+                navigationPath.isEmpty
+                    ? (hasAPIKey ? "Speak, or type a draft…" : "Type a draft…")
+                    : (hasAPIKey ? "Speak, or type a bullet…" : "Type a bullet…"),
+                text: $typedDraft,
+                axis: .vertical
+            )
                 .lineLimit(1...5)
                 .focused($isTypingFocused)
                 .submitLabel(.send)
@@ -264,16 +289,26 @@ struct PhoneDraftsView: View {
         guard !text.isEmpty else { return }
         typedDraft = ""
         errorMessage = nil
+        if let focus = navigationPath.last {
+            drafts.addBullet(text, at: focus)
+            return
+        }
         let headers = DraftHeaderIndex.headers(in: store.items)
         Task { await drafts.submit(text, headers: headers, currentID: nil) }
     }
 
     private func transcribe(_ url: URL) {
         let headers = DraftHeaderIndex.headers(in: store.items)
+        // Speech goes where you are: into the open draft as a bullet, or a new draft.
+        let target = navigationPath.last
         Task {
-            if let message = await drafts.transcribeAndSubmit(url, headers: headers, currentID: nil) {
-                errorMessage = message
+            let message: String?
+            if let target, drafts.bullets(at: target) != nil {
+                message = await drafts.transcribeIntoBullet(url, at: target, headers: headers)
+            } else {
+                message = await drafts.transcribeAndSubmit(url, headers: headers, currentID: nil)
             }
+            if let message { errorMessage = message }
         }
     }
 
@@ -321,6 +356,7 @@ struct PhoneDraftsView: View {
 private struct PhoneDraftRow: View {
     let draft: NoteDraft
     @ObservedObject var store: OutlineStore
+    let onOpen: () -> Void
     let onPickPath: () -> Void
     let onPush: () -> Void
 
@@ -383,6 +419,19 @@ private struct PhoneDraftRow: View {
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
+                    Button(action: onOpen) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "list.bullet.indent")
+                            Text(draft.bulletCount == 0
+                                 ? "Add bullets"
+                                 : draft.bulletCount == 1 ? "1 bullet" : "\(draft.bulletCount) bullets")
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -404,6 +453,137 @@ private struct PhoneDraftRow: View {
         .listRowInsets(EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16))
         .listRowSeparator(.hidden)
         .listRowBackground(Color.clear)
+    }
+}
+
+// MARK: - Open draft
+
+/// A draft (or a bullet inside it) opened like a note: its title, where the draft goes,
+/// and the bullets under it. Speech and typing add bullets here.
+private struct PhoneDraftDetailView: View {
+    let focus: DraftFocus
+    @ObservedObject var store: OutlineStore
+    let listeningIndicator: AnyView
+    let onOpen: (DraftFocus) -> Void
+    let onPickPath: () -> Void
+    let onPush: (NoteDraft) -> Void
+
+    @ObservedObject private var drafts = DraftStore.shared
+
+    private var draft: NoteDraft? { drafts.draft(focus.draftID) }
+    private var bullets: [DraftBullet] { drafts.bullets(at: focus) ?? [] }
+
+    var body: some View {
+        List {
+            TextField("Untitled", text: Binding(
+                get: { drafts.titles(for: focus).last ?? "" },
+                set: { drafts.setTitle($0, at: focus) }
+            ), axis: .vertical)
+            .font(.title2.weight(.semibold))
+            .lineLimit(1...4)
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+
+            if focus.bulletPath.isEmpty, let draft {
+                Button(action: onPickPath) {
+                    HStack(spacing: 4) {
+                        Image(systemName: draft.isUnfiled ? "questionmark.folder" : "arrow.turn.down.right")
+                        Text(draft.isUnfiled ? "Choose where this goes" : pathText(draft))
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(draft.isUnfiled ? Color.orange : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+            }
+
+            if bullets.isEmpty {
+                Text("Keep talking. Each pause adds a bullet here. Tap a bullet's arrow to go deeper.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+            }
+
+            ForEach(bullets) { bullet in
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    if bullet.isTranscribing {
+                        ProgressView()
+                        Text("Transcribing…")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Image(systemName: "circle.fill")
+                            .font(.system(size: 6))
+                            .foregroundStyle(.secondary)
+                        TextField("Empty bullet", text: Binding(
+                            get: { bullet.text },
+                            set: { drafts.setBulletText(bullet.id, at: focus, to: $0) }
+                        ), axis: .vertical)
+                        .lineLimit(1...10)
+                        Button {
+                            onOpen(focus.opening(bullet.id))
+                        } label: {
+                            HStack(spacing: 3) {
+                                if bullet.descendantCount > 0 {
+                                    Text("\(bullet.descendantCount)")
+                                        .font(.caption)
+                                }
+                                Image(systemName: "chevron.right")
+                                    .font(.footnote.weight(.semibold))
+                            }
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 6)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Open bullet")
+                    }
+                }
+                .padding(.vertical, 4)
+                .listRowBackground(Color.clear)
+                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                    Button(role: .destructive) {
+                        drafts.removeBullet(bullet.id, at: focus)
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
+                }
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(Color.black)
+        .scrollDismissesKeyboard(.interactively)
+        .navigationTitle(focus.bulletPath.isEmpty ? "Draft" : "Bullet")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                listeningIndicator
+            }
+            if let draft {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Push") { onPush(draft) }
+                        .disabled(draft.isUnfiled || draft.isSorting)
+                }
+            }
+        }
+    }
+
+    private func pathText(_ draft: NoteDraft) -> String {
+        var parts: [String]
+        if let headerID = draft.headerID {
+            let path = store.titlePath(to: headerID)
+            parts = path.isEmpty ? ["Missing note"] : path
+        } else {
+            parts = ["Top level"]
+        }
+        if let newHeader = draft.newHeader { parts.append("+ \(newHeader)") }
+        return parts.joined(separator: " › ")
     }
 }
 

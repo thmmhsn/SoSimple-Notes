@@ -72,6 +72,9 @@ struct DraftsPage: View {
     @State private var typedDraft = ""
     @State private var errorMessage: String?
     @State private var lastPushed: (title: String, id: UUID?)?
+    /// The draft (or bullet inside it) that is open. While one is open, speech and typing
+    /// add bullets to it instead of new drafts.
+    @State private var focus: DraftFocus?
     @FocusState private var isTypingFocused: Bool
 
     var body: some View {
@@ -81,25 +84,34 @@ struct DraftsPage: View {
             Divider()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    title
-                    notices
-                    ForEach(drafts.drafts) { draft in
-                        DraftRow(
-                            draft: draft,
-                            store: store,
-                            headers: headers,
-                            onPush: { push(draft) },
-                            onDelete: { drafts.remove(draft.id) }
-                        )
-                    }
-                    typingRow(headers: headers)
-                    if drafts.drafts.isEmpty {
-                        emptyHint
+                    if let focus, drafts.bullets(at: focus) != nil {
+                        focusedContent(focus, headers: headers)
+                    } else {
+                        title
+                        notices
+                        ForEach(drafts.drafts) { draft in
+                            DraftRow(
+                                draft: draft,
+                                store: store,
+                                headers: headers,
+                                onOpen: { open(DraftFocus(draftID: draft.id)) },
+                                onPush: { push(draft) },
+                                onDelete: { drafts.remove(draft.id) }
+                            )
+                        }
+                        typingRow(headers: headers)
+                        if drafts.drafts.isEmpty {
+                            emptyHint
+                        }
                     }
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             }
+        }
+        .onChange(of: drafts.drafts) { _, _ in
+            // The open draft was pushed or discarded: go back to the list.
+            if let focus, drafts.bullets(at: focus) == nil { self.focus = nil }
         }
         .surfaceBackground(.editor)
         .onAppear {
@@ -120,7 +132,22 @@ struct DraftsPage: View {
             // The microphone only stays on while Subnote is in front.
             listener.stop(flush: true)
         }
-        .onExitCommand(perform: onClose)
+        .onExitCommand(perform: goBack)
+    }
+
+    private func open(_ newFocus: DraftFocus) {
+        focus = newFocus
+        typedDraft = ""
+        isTypingFocused = true
+    }
+
+    /// Up one level: bullet → its parent → the draft → the drafts list → notes.
+    private func goBack() {
+        if let focus {
+            self.focus = focus.parent
+        } else {
+            onClose()
+        }
     }
 
     /// Listens whenever the page is showing, Subnote is in front, a key is set and the
@@ -137,20 +164,46 @@ struct DraftsPage: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Button(action: onClose) {
+            Button(action: goBack) {
                 Image(systemName: "chevron.backward")
             }
             .buttonStyle(.borderless)
-            .help("Back to notes (Esc)")
+            .help(focus == nil ? "Back to notes (Esc)" : "Back (Esc)")
 
             Image(systemName: "chevron.right")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Text("Drafts")
+            Button("Drafts") { focus = nil }
+                .buttonStyle(.plain)
+                .disabled(focus == nil)
+
+            if let focus {
+                let titles = drafts.titles(for: focus)
+                ForEach(Array(titles.enumerated()), id: \.offset) { index, title in
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button {
+                        self.focus = DraftFocus(draftID: focus.draftID, bulletPath: Array(focus.bulletPath.prefix(index)))
+                    } label: {
+                        Text(title.isEmpty ? "Untitled" : title)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: 180, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(index == titles.count - 1)
+                }
+            }
 
             Spacer()
 
-            if drafts.drafts.filter({ !$0.isSorting && !$0.isUnfiled }).count > 1 {
+            if let focus, let draft = drafts.draft(focus.draftID) {
+                Button("Push") { push(draft) }
+                    .buttonStyle(.borderless)
+                    .disabled(draft.isUnfiled || draft.isSorting)
+                    .help(draft.isUnfiled ? "Pick where this goes first" : "Push this draft and its bullets into the outline")
+            } else if drafts.drafts.filter({ !$0.isSorting && !$0.isUnfiled }).count > 1 {
                 Button("Push All") { pushAll() }
                     .buttonStyle(.borderless)
                     .help("Push every draft that has a place")
@@ -266,7 +319,43 @@ struct DraftsPage: View {
         .padding(.bottom, 10)
     }
 
-    /// The last row: type a draft like a new note.
+    /// An open draft or bullet: its title like a zoomed-in note, then its bullets.
+    @ViewBuilder
+    private func focusedContent(_ focus: DraftFocus, headers: [DraftHeader]) -> some View {
+        TextField("Untitled", text: Binding(
+            get: { drafts.titles(for: focus).last ?? "" },
+            set: { drafts.setTitle($0, at: focus) }
+        ), axis: .vertical)
+        .textFieldStyle(.plain)
+        .font(.system(size: 18, weight: .semibold))
+        .lineLimit(1...4)
+        .padding(.horizontal, 8)
+        .padding(.top, 6)
+        if focus.bulletPath.isEmpty, let draft = drafts.draft(focus.draftID) {
+            DraftPathButton(draft: draft, store: store, headers: headers)
+                .padding(.horizontal, 8)
+                .padding(.top, 4)
+        }
+        Spacer().frame(height: 12)
+        notices
+        ForEach(drafts.bullets(at: focus) ?? []) { bullet in
+            DraftBulletRow(
+                bullet: bullet,
+                focus: focus,
+                onOpen: { open(focus.opening(bullet.id)) }
+            )
+        }
+        typingRow(headers: headers)
+        if (drafts.bullets(at: focus) ?? []).isEmpty {
+            Text("Keep talking. Each pause adds a bullet here. Click a bullet's dot to go deeper.")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .padding(.leading, 42)
+                .padding(.top, 8)
+        }
+    }
+
+    /// The last row: type a draft (or, inside a draft, a bullet) like a new note.
     private func typingRow(headers: [DraftHeader]) -> some View {
         HStack(alignment: .top, spacing: 0) {
             Image(systemName: "plus")
@@ -274,7 +363,9 @@ struct DraftsPage: View {
                 .foregroundStyle(.tertiary)
                 .frame(width: 34, height: 34)
             TextField(
-                hasAPIKey ? "Speak, or type a draft…" : "Type a draft, e.g. “website todo: fix the footer”",
+                focus != nil
+                    ? (hasAPIKey ? "Speak, or type a bullet…" : "Type a bullet…")
+                    : (hasAPIKey ? "Speak, or type a draft…" : "Type a draft, e.g. “website todo: fix the footer”"),
                 text: $typedDraft,
                 axis: .vertical
             )
@@ -305,32 +396,27 @@ struct DraftsPage: View {
         typedDraft = ""
         errorMessage = nil
         isTypingFocused = true
+        if let focus {
+            drafts.addBullet(text, at: focus)
+            return
+        }
         let currentID = currentItemID
         Task { await drafts.submit(text, headers: headers, currentID: currentID) }
     }
 
     private func transcribe(_ url: URL) {
         let headers = DraftHeaderIndex.headers(in: store.items)
-        let placeholderID = drafts.addPlaceholder(DraftStore.transcribingText)
+        // Speech goes where you are: into the open draft as a bullet, or a new draft.
+        let target = focus
         let currentID = currentItemID
-        // Header titles help the transcriber spell names the way the outline does.
-        let vocabulary = Array(Set(headers.map(\.title))).sorted().prefix(80).joined(separator: ", ")
         Task {
-            defer { try? FileManager.default.removeItem(at: url) }
-            do {
-                let text = try await OpenAIClient.transcribe(
-                    fileURL: url,
-                    prompt: vocabulary.isEmpty ? nil : "Quick notes filed under headers such as: \(vocabulary)."
-                )
-                guard !text.isEmpty else {
-                    drafts.remove(placeholderID)
-                    return
-                }
-                await drafts.submit(text, replacing: placeholderID, headers: headers, currentID: currentID)
-            } catch {
-                drafts.remove(placeholderID)
-                errorMessage = error.localizedDescription
+            let message: String?
+            if let target, drafts.bullets(at: target) != nil {
+                message = await drafts.transcribeIntoBullet(url, at: target, headers: headers)
+            } else {
+                message = await drafts.transcribeAndSubmit(url, headers: headers, currentID: currentID)
             }
+            if let message { errorMessage = message }
         }
     }
 
@@ -352,32 +438,12 @@ struct DraftsPage: View {
         if pushed == 1 { lastPushed = last } else if pushed > 1 { lastPushed = ("\(pushed) drafts", nil) }
     }
 
-    /// Pushes one draft and removes it. Returns what to show, or nil when it couldn't be pushed.
+    /// Pushes one draft (with its bullets) and removes it. Returns what to show, or nil
+    /// when it couldn't be pushed.
     private func pushToOutline(_ draft: NoteDraft) -> (title: String, id: UUID?)? {
-        guard !draft.isSorting, !draft.isUnfiled else { return nil }
-        let lines = draft.text
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        guard let title = lines.first else {
-            drafts.update(draft.id) { $0.notice = "The draft is empty." }
-            return nil
-        }
-        // Extra lines become subnotes of the first.
-        let note = OutlineItem(title: title, children: lines.dropFirst().map { OutlineItem(title: $0) })
-        switch store.pushDraft(note, under: draft.headerID, newHeader: draft.newHeader) {
-        case .success(let landedIn):
-            drafts.remove(draft.id)
-            store.flashHighlight([note.id])
-            return (title, landedIn)
-        case .failure:
-            drafts.update(draft.id) {
-                $0.headerID = nil
-                $0.isUnfiled = true
-                $0.notice = "That place no longer exists. Pick another one."
-            }
-            return nil
-        }
+        guard let pushed = drafts.push(draft, using: store.pushDraft) else { return nil }
+        store.flashHighlight([pushed.noteID])
+        return (pushed.title, pushed.landedIn)
     }
 }
 
@@ -389,11 +455,11 @@ private struct DraftRow: View {
     let draft: NoteDraft
     @ObservedObject var store: OutlineStore
     let headers: [DraftHeader]
+    let onOpen: () -> Void
     let onPush: () -> Void
     let onDelete: () -> Void
 
     @ObservedObject private var drafts = DraftStore.shared
-    @State private var isPickingPath = false
     @State private var isHovering = false
 
     private var text: Binding<String> {
@@ -408,13 +474,12 @@ private struct DraftRow: View {
             Group {
                 if draft.isSorting {
                     ProgressView().controlSize(.mini)
+                        .frame(width: 34, height: 34)
                 } else {
-                    Image(systemName: "circle.fill")
-                        .font(.system(size: 6))
-                        .foregroundStyle(.secondary)
+                    DraftBulletDot(hasChildren: !draft.bullets.isEmpty, action: onOpen)
+                        .help("Open to brainstorm bullets under this draft")
                 }
             }
-            .frame(width: 34, height: 34)
 
             VStack(alignment: .leading, spacing: 2) {
                 if draft.isSorting {
@@ -431,7 +496,18 @@ private struct DraftRow: View {
                         .font(.system(size: 16))
                         .lineLimit(1...10)
                         .padding(.top, 7)
-                    pathButton
+                    HStack(spacing: 6) {
+                        DraftPathButton(draft: draft, store: store, headers: headers)
+                        if draft.bulletCount > 0 {
+                            Button(action: onOpen) {
+                                Text(draft.bulletCount == 1 ? "1 bullet" : "\(draft.bulletCount) bullets")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Open")
+                        }
+                    }
                     if let notice = draft.notice {
                         Text(notice)
                             .font(.system(size: 11))
@@ -467,13 +543,24 @@ private struct DraftRow: View {
         .onHover { isHovering = $0 }
     }
 
+}
+
+/// Where a draft will go, as a breadcrumb. Click to pick another place.
+struct DraftPathButton: View {
+    let draft: NoteDraft
+    @ObservedObject var store: OutlineStore
+    let headers: [DraftHeader]
+
+    @ObservedObject private var drafts = DraftStore.shared
+    @State private var isPickingPath = false
+
     private var pathSegments: [String] {
         guard let headerID = draft.headerID else { return ["Top level"] }
         let path = store.path(for: headerID)
         return path.isEmpty ? ["Missing note"] : path
     }
 
-    private var pathButton: some View {
+    var body: some View {
         HStack(spacing: 4) {
             Button {
                 isPickingPath = true
@@ -535,6 +622,91 @@ private struct DraftRow: View {
                 .help("Don't create a new note; file it directly in \(pathSegments.last ?? "this note")")
             }
         }
+    }
+}
+
+/// One bullet inside an open draft: a dot (click to open it), editable text, and
+/// discard on hover.
+private struct DraftBulletRow: View {
+    let bullet: DraftBullet
+    let focus: DraftFocus
+    let onOpen: () -> Void
+
+    @ObservedObject private var drafts = DraftStore.shared
+    @State private var isHovering = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 0) {
+            if bullet.isTranscribing {
+                ProgressView().controlSize(.mini)
+                    .frame(width: 34, height: 34)
+                Text("Transcribing…")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 7)
+                Spacer()
+            } else {
+                DraftBulletDot(hasChildren: !bullet.children.isEmpty, action: onOpen)
+                    .help("Open to add bullets under this one")
+                TextField("Empty bullet", text: Binding(
+                    get: { bullet.text },
+                    set: { drafts.setBulletText(bullet.id, at: focus, to: $0) }
+                ), axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.system(size: 16))
+                .lineLimit(1...10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if bullet.descendantCount > 0 {
+                    Text("\(bullet.descendantCount)")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                        .frame(height: 34)
+                        .padding(.trailing, 6)
+                }
+                Button {
+                    drafts.removeBullet(bullet.id, at: focus)
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .frame(height: 34)
+                .opacity(isHovering ? 1 : 0)
+                .help("Delete bullet")
+            }
+        }
+        .padding(.trailing, 8)
+        .contentShape(Rectangle())
+        .onHover { isHovering = $0 }
+    }
+}
+
+/// The bullet in front of a draft or a draft bullet: a dot, or a chevron when it has
+/// bullets under it. Clicking it opens it, like zooming into a note.
+struct DraftBulletDot: View {
+    let hasChildren: Bool
+    let action: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Group {
+                if hasChildren {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                } else {
+                    Image(systemName: "circle.fill")
+                        .font(.system(size: 6))
+                }
+            }
+            .foregroundStyle(.secondary)
+            .frame(width: 22, height: 22)
+            .background(Circle().fill(Color.primary.opacity(isHovering ? 0.1 : 0)))
+            .frame(width: 34, height: 34)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
     }
 }
 

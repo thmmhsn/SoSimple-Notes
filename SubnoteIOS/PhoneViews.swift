@@ -254,6 +254,8 @@ struct PhoneOutlineView: View {
     @Binding var isSearchPresented: Bool
 
     @State private var selectedItemIDs = Set<UUID>()
+    /// The Pinned section on Home starts collapsed; the choice is remembered.
+    @AppStorage("subnote.home.pinnedExpanded") private var isPinnedSectionExpanded = false
     @State private var isSelecting = false
     @State private var pendingMoveID: UUID?
     @State private var pendingNavigationEditingItemID: UUID?
@@ -335,11 +337,30 @@ struct PhoneOutlineView: View {
 
                 if !pinnedItems.isEmpty {
                     Section {
-                        ForEach(pinnedItems) { item in
-                            pinnedRow(item)
+                        if isPinnedSectionExpanded {
+                            ForEach(pinnedItems) { item in
+                                pinnedRow(item)
+                            }
                         }
                     } header: {
-                        Text("Pinned")
+                        Button {
+                            withAnimation(.snappy) { isPinnedSectionExpanded.toggle() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text("Pinned")
+                                if !isPinnedSectionExpanded {
+                                    Text("\(pinnedItems.count)")
+                                        .foregroundStyle(.tertiary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .rotationEffect(.degrees(isPinnedSectionExpanded ? 90 : 0))
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isPinnedSectionExpanded ? "Collapse pinned notes" : "Expand pinned notes")
                     }
                 }
 
