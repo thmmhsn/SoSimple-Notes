@@ -186,6 +186,9 @@ struct NoteNavigationCandidate: Identifiable, Equatable {
     let title: String
     let path: [String]
     let score: Double
+    /// How close the note is to where the user is: 0 inside the open note, 1 under its
+    /// parent, 2 under its grandparent… `Int.max` when unrelated (or nothing is open).
+    var proximity: Int = .max
 }
 
 enum NoteNavigationResult {
@@ -206,13 +209,17 @@ enum NoteNavigator {
     ) -> NoteNavigationResult {
         let entries = store.allNoteEntries()
         let nearby = nearbyIDs(of: currentID, in: store)
+        let proximity = proximityLevels(of: currentID, in: store)
 
         // Score every reading of the request ("groceries and add apples" as one title, or
         // "groceries" then "add apples") and keep the one whose best note matches best.
         // The full phrase comes first and wins ties.
         var bestAttempt: (ranked: [NoteNavigationCandidate], then: String?)?
         for target in intent.targets {
-            let ranked = rank(target.phrase, entries: entries, store: store, nearby: nearby, currentID: currentID)
+            let ranked = rank(
+                target.phrase, entries: entries, store: store, nearby: nearby,
+                proximity: proximity, currentID: currentID
+            )
             if (ranked.first?.score ?? 0) > (bestAttempt?.ranked.first?.score ?? -1) {
                 bestAttempt = (ranked, target.then)
             }
@@ -231,6 +238,14 @@ enum NoteNavigator {
         let close = ranked.prefix(5).filter { $0.score >= best.score - clearMargin && $0.score >= matchThreshold }
         if close.count <= 1 {
             return .match(best, then: then)
+        }
+        // Many projects each have a "TODO": when one of the equally good matches is
+        // clearly closer to the open note (inside it, or under the same parent), that's
+        // the one meant. Only ask when the closest ones are equally close.
+        let closest = close.map(\.proximity).min() ?? .max
+        let closestMatches = close.filter { $0.proximity == closest }
+        if closest != .max, closestMatches.count == 1, let pick = closestMatches.first {
+            return .match(pick, then: then)
         }
         return .ambiguous(Array(close), then: then)
     }
@@ -298,6 +313,7 @@ enum NoteNavigator {
         entries: [OutlineSearchResult],
         store: OutlineStore,
         nearby: Set<UUID>,
+        proximity: [UUID: Int],
         currentID: UUID?
     ) -> [NoteNavigationCandidate] {
         let readings = readings(for: phrase)
@@ -379,9 +395,33 @@ enum NoteNavigator {
             score -= Double(min(entry.path.count, 10)) * 0.004
             if entry.isComplete { score -= 0.02 }
 
-            scored.append(NoteNavigationCandidate(id: entry.id, title: entry.title, path: entry.path, score: score))
+            scored.append(NoteNavigationCandidate(
+                id: entry.id, title: entry.title, path: entry.path, score: score,
+                proximity: proximity[entry.id] ?? .max
+            ))
         }
         return scored.sorted { $0.score > $1.score }
+    }
+
+    /// For every note related to the open one, the number of levels up from the open
+    /// note to their nearest shared ancestor: 0 for the open note and everything inside
+    /// it, 1 for its parent and the parent's other subnotes, and so on up to the top.
+    private static func proximityLevels(of currentID: UUID?, in store: OutlineStore) -> [UUID: Int] {
+        guard let currentID else { return [:] }
+        var levels: [UUID: Int] = [:]
+        func collect(_ item: OutlineItem, level: Int) {
+            guard levels[item.id] == nil else { return }
+            levels[item.id] = level
+            for child in item.children { collect(child, level: level) }
+        }
+        var ancestor: UUID? = currentID
+        var level = 0
+        while let id = ancestor {
+            if let item = store.item(for: id) { collect(item, level: level) }
+            ancestor = store.parentID(for: id)
+            level += 1
+        }
+        return levels
     }
 
     /// Notes under the current note, its siblings and their subnotes (the page the user
