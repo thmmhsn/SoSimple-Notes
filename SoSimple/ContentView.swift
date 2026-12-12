@@ -2247,6 +2247,19 @@ struct ContentView: View {
                             .position(x: selectionRectangle.midX, y: selectionRectangle.midY)
                     }
                 }
+                .background(
+                    // ⌘-drag draws the selection rectangle from anywhere in the pane,
+                    // including on top of rows.
+                    CommandSelectionDragMonitor(
+                        onDrag: { location in
+                            updateSelectionDrag(to: location, allowsStartOnRow: true)
+                        },
+                        onEnd: {
+                            selectionDragStart = nil
+                            selectionDragCurrent = nil
+                        }
+                    )
+                )
                 .coordinateSpace(name: "outlineSelection")
                 .frame(maxWidth: .infinity, alignment: .topLeading)
                 .onPreferenceChange(RowFramePreferenceKey.self) { frames in
@@ -2595,9 +2608,9 @@ struct ContentView: View {
         editingItemID = id
     }
 
-    private func updateSelectionDrag(to location: CGPoint) {
+    private func updateSelectionDrag(to location: CGPoint, allowsStartOnRow: Bool = false) {
         if selectionDragStart == nil {
-            guard !isPointInsideRow(location) else { return }
+            guard allowsStartOnRow || !isPointInsideRow(location) else { return }
             selectionDragStart = location
             editingItemID = nil
             isFocusedTitleEditing = false
@@ -4954,6 +4967,102 @@ struct PaneActivationMouseMonitor: NSViewRepresentable {
                 }
                 return event
             }
+        }
+    }
+}
+
+/// Lets a ⌘-drag that starts anywhere in the pane's scroll area (rows included)
+/// draw the selection rectangle. Once ⌘ is down at mouse-down, the drag events are
+/// consumed so rows don't start text selection or drag-to-reorder. Reported points
+/// are in this view's (flipped) coordinates, which match the SwiftUI space it backs.
+struct CommandSelectionDragMonitor: NSViewRepresentable {
+    let onDrag: (CGPoint) -> Void
+    let onEnd: () -> Void
+
+    func makeNSView(context: Context) -> MonitorView {
+        let view = MonitorView()
+        view.install()
+        return view
+    }
+
+    func updateNSView(_ view: MonitorView, context: Context) {
+        view.onDrag = onDrag
+        view.onEnd = onEnd
+    }
+
+    final class MonitorView: NSView {
+        var onDrag: ((CGPoint) -> Void)?
+        var onEnd: (() -> Void)?
+        private var eventMonitor: Any?
+        private var trackingStart: CGPoint?
+        private var isDragging = false
+
+        override var isFlipped: Bool { true }
+
+        deinit {
+            if let eventMonitor {
+                NSEvent.removeMonitor(eventMonitor)
+            }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            nil
+        }
+
+        func install() {
+            guard eventMonitor == nil else { return }
+            eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
+                guard let self, event.window === self.window else { return event }
+                return self.handle(event)
+            }
+        }
+
+        private func handle(_ event: NSEvent) -> NSEvent? {
+            switch event.type {
+            case .leftMouseDown:
+                trackingStart = nil
+                isDragging = false
+                let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+                if flags == [.command], isInsidePane(event) {
+                    trackingStart = convert(event.locationInWindow, from: nil)
+                }
+                return event
+
+            case .leftMouseDragged:
+                guard let trackingStart else { return event }
+                let location = convert(event.locationInWindow, from: nil)
+                if !isDragging {
+                    guard hypot(location.x - trackingStart.x, location.y - trackingStart.y) >= 3 else {
+                        return nil
+                    }
+                    isDragging = true
+                    onDrag?(trackingStart)
+                }
+                onDrag?(location)
+                return nil
+
+            case .leftMouseUp:
+                let wasDragging = isDragging
+                trackingStart = nil
+                isDragging = false
+                if wasDragging {
+                    onEnd?()
+                }
+                return event
+
+            default:
+                return event
+            }
+        }
+
+        /// The click is within the visible scroll area of this pane, not only over
+        /// the content, so a drag can start in empty space below the last row.
+        private func isInsidePane(_ event: NSEvent) -> Bool {
+            if let scrollView = enclosingScrollView {
+                let point = scrollView.convert(event.locationInWindow, from: nil)
+                return scrollView.bounds.contains(point)
+            }
+            return bounds.contains(convert(event.locationInWindow, from: nil))
         }
     }
 }
