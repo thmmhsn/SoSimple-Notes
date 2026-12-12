@@ -235,19 +235,28 @@ enum NoteNavigator {
 
     private static func decide(_ ranked: [NoteNavigationCandidate], then: String?) -> NoteNavigationResult {
         guard let best = ranked.first else { return .notFound(query: "", suggestions: []) }
-        let close = ranked.prefix(5).filter { $0.score >= best.score - clearMargin && $0.score >= matchThreshold }
+        // Consider every equally good match, not just the first few: with ten projects
+        // that each have a "TODO", the one in the open project can rank anywhere.
+        let close = ranked.filter { $0.score >= best.score - clearMargin && $0.score >= matchThreshold }
         if close.count <= 1 {
             return .match(best, then: then)
         }
-        // Many projects each have a "TODO": when one of the equally good matches is
-        // clearly closer to the open note (inside it, or under the same parent), that's
-        // the one meant. Only ask when the closest ones are equally close.
-        let closest = close.map(\.proximity).min() ?? .max
-        let closestMatches = close.filter { $0.proximity == closest }
-        if closest != .max, closestMatches.count == 1, let pick = closestMatches.first {
-            return .match(pick, then: then)
+        // When one of the equally good matches is clearly nearest to the open note
+        // (inside it first, then under its parent, …) and, among those, the shallowest
+        // ("Project › TODO" over "Project › tasks › TODO"), that's the one meant.
+        func isNearer(_ a: NoteNavigationCandidate, _ b: NoteNavigationCandidate) -> Bool {
+            if a.proximity != b.proximity { return a.proximity < b.proximity }
+            if a.path.count != b.path.count { return a.path.count < b.path.count }
+            return a.score > b.score
         }
-        return .ambiguous(Array(close), then: then)
+        let byNearness = close.sorted(by: isNearer)
+        let first = byNearness[0], second = byNearness[1]
+        if first.proximity != .max,
+           first.proximity < second.proximity
+            || (first.proximity == second.proximity && first.path.count < second.path.count) {
+            return .match(first, then: then)
+        }
+        return .ambiguous(Array(byNearness.prefix(5)), then: then)
     }
 
     // MARK: Ranking
